@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from box_elephant.db import Base
 from box_elephant.settings import get_settings
+from box_elephant.tenancy import models as models  # noqa: F401  registers tables
 
 target_metadata = Base.metadata
 
