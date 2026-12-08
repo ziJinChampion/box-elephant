@@ -104,3 +104,44 @@ async def test_session_token_is_stored_hashed(client, db):
     token = client.cookies["be_session"]
     stored = (await db.execute(select(Session.token_hash))).scalar_one()
     assert stored != token and len(stored) == 64
+
+
+async def test_concurrent_login_burst_cannot_exceed_limit(app, client):
+    from httpx import ASGITransport, AsyncClient
+
+    await client.post("/api/v1/setup", json=CREDS)
+    bad = {"email": "ada@example.com", "password": "nopenope"}
+
+    async def attempt() -> int:
+        async with AsyncClient(transport=ASGITransport(app), base_url="http://test") as c:
+            return (await c.post("/api/v1/auth/login", json=bad)).status_code
+
+    codes = await asyncio.gather(*(attempt() for _ in range(30)))
+    assert codes.count(401) == 10
+    assert codes.count(429) == 20
+
+
+async def test_throttle_key_always_has_ttl(client):
+    from box_elephant.redis import get_redis
+
+    await client.post("/api/v1/setup", json=CREDS)
+    client.cookies.clear()
+    await client.post(
+        "/api/v1/auth/login", json={"email": "ada@example.com", "password": "nopenope"}
+    )
+    redis = get_redis()
+    keys = [k async for k in redis.scan_iter("login_fail:*")]
+    assert len(keys) == 1
+    assert 0 < await redis.ttl(keys[0]) <= 900
+
+
+async def test_successful_login_resets_throttle(client):
+    await client.post("/api/v1/setup", json=CREDS)
+    client.cookies.clear()
+    bad = {"email": "ada@example.com", "password": "nopenope"}
+    for _ in range(9):
+        assert (await client.post("/api/v1/auth/login", json=bad)).status_code == 401
+    assert (await client.post("/api/v1/auth/login", json=CREDS)).status_code == 200
+    client.cookies.clear()
+    for _ in range(10):
+        assert (await client.post("/api/v1/auth/login", json=bad)).status_code == 401

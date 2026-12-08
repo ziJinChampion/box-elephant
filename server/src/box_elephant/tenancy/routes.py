@@ -58,24 +58,24 @@ async def login(
     key = f"login_fail:{body.email}:{ip}"
     redis = get_redis()
     try:
-        failures = int(await redis.get(key) or 0)
+        # Reserve the attempt atomically before verifying; TTL is set with the first attempt.
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.set(key, 0, ex=LOGIN_FAIL_WINDOW_SECONDS, nx=True)
+            pipe.incr(key)
+            attempts = int((await pipe.execute())[1])
     except Exception:
-        log.warning("login throttle unavailable (redis read failed)", exc_info=True)
-        failures = 0
-    if failures >= MAX_LOGIN_FAILURES:
+        log.warning("login throttle unavailable (redis failed)", exc_info=True)
+        attempts = 0
+    if attempts > MAX_LOGIN_FAILURES:
         raise HTTPException(status_code=429, detail="too many attempts")
 
     user = await service.authenticate(db, body.email, body.password)
-    try:
-        if user is None:
-            await redis.incr(key)
-            await redis.expire(key, LOGIN_FAIL_WINDOW_SECONDS)
-        else:
-            await redis.delete(key)
-    except Exception:
-        log.warning("login throttle unavailable (redis write failed)", exc_info=True)
     if user is None:
         raise HTTPException(status_code=401, detail="invalid credentials")
+    try:
+        await redis.delete(key)
+    except Exception:
+        log.warning("login throttle unavailable (redis failed)", exc_info=True)
 
     token = await service.create_session(db, user, get_settings().session_ttl_hours)
     _set_cookie(response, token)
