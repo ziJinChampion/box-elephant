@@ -8,7 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 McpName = Annotated[str, Field(pattern=r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$")]
 AuthType = Literal["none", "static_headers", "forward"]
 Url = Annotated[str, Field(max_length=2048)]
-Headers = dict[str, Annotated[str, Field(max_length=4096)]]
+HeaderName = Annotated[str, Field(max_length=256)]
+Headers = dict[HeaderName, Annotated[str, Field(max_length=4096)]]
 Context = dict[str, Annotated[str, Field(max_length=4096)]]
 
 
@@ -17,7 +18,7 @@ class _Strict(BaseModel):
 
 
 class ForwardRule(_Strict):
-    header: str
+    header: HeaderName
     context_key: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,100}$")
     required: bool = True
 

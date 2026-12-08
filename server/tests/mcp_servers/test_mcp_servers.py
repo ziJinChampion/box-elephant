@@ -2,12 +2,14 @@ import re
 import socket
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import func, select, text, update
 
 from box_elephant.db import get_engine
 from box_elephant.mcp_servers import service
 from box_elephant.mcp_servers.client import ToolInfo
 from box_elephant.mcp_servers.models import McpServer
+from box_elephant.mcp_servers.schemas import ForwardRule, McpServerCreate
 from box_elephant.settings import get_settings
 from tests.factories import project_client
 
@@ -167,6 +169,34 @@ async def test_oversized_catalog_is_rejected_and_previous_kept(app, db, mcp_serv
     assert {t["name"] for t in failed["tools"]} == {"echo", "add"}
 
 
+async def test_catalog_with_nul_is_rejected_and_previous_kept(app, db, mcp_server):
+    c, _ = await project_client(app, db)
+    body = await _create(c, mcp_server)
+    assert mcp_server._mcp is not None
+    mcp_server._mcp.add_tool(lambda: "", name="nul", description="a\x00b")
+    try:
+        resp = await c.post(f"{URL}/{body['id']}/refresh")
+    finally:
+        mcp_server._mcp.remove_tool("nul")
+    assert resp.status_code == 200, resp.text
+    failed = resp.json()
+    assert failed["status"] == "error"
+    assert failed["last_error"] == "CatalogInvalid: invalid tool catalog"
+    assert {t["name"] for t in failed["tools"]} == {"echo", "add"}
+
+
+async def test_error_message_with_nul_is_stored(app, db, mcp_server, monkeypatch):
+    c, _ = await project_client(app, db)
+
+    async def boom(url, headers):
+        raise ConnectionError("bad\x00reply")
+
+    monkeypatch.setattr(service, "fetch_tools", boom)
+    resp = await c.post(URL, json={"name": "srv", "url": mcp_server.url, "auth_type": "none"})
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["last_error"] == "ConnectionError: badreply"
+
+
 async def test_last_error_redacts_header_values(app, db, mcp_server, monkeypatch):
     c, _ = await project_client(app, db)
 
@@ -259,6 +289,23 @@ async def test_header_rules(app, db, header):
     body = {**body, "auth_type": "forward", "headers": None, "forward_rules": rules}
     resp = await c.post(URL, json={k: v for k, v in body.items() if v is not None})
     assert resp.json() == {"detail": f"header not allowed: {header}"}
+
+
+@pytest.mark.parametrize("n", [256, 257])
+def test_header_name_length_limit(n):
+    name = "x" * n
+    cases = [
+        lambda: McpServerCreate(
+            name="srv", url="http://h/", auth_type="static_headers", headers={name: "v"}
+        ),
+        lambda: ForwardRule(header=name, context_key="k"),
+    ]
+    for build in cases:
+        if n <= 256:
+            build()
+        else:
+            with pytest.raises(ValidationError):
+                build()
 
 
 async def test_header_value_with_crlf_is_422(app, db):

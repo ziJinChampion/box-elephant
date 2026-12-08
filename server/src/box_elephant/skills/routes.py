@@ -22,13 +22,14 @@ router = APIRouter(prefix="/api/v1/skills")
 ScopeDep = Annotated[Scope, Depends(project_scope)]
 
 
-_MULTIPART_OVERHEAD = 64 * 1024
+# Body limit for the two upload routes (the app-wide limit is lower; see app.py).
+MAX_UPLOAD_BYTES = MAX_ZIP_BYTES + 64 * 1024  # multipart overhead
 
 
 async def _read_upload(request: Request) -> bytes:
     """Check Content-Length before the form is parsed (parsing spools the body to disk)."""
     declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > MAX_ZIP_BYTES + _MULTIPART_OVERHEAD:
+    if declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
         raise TooLarge("skill is too large")
     async with request.form() as form:
         file = form.get("file")

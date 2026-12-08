@@ -139,7 +139,7 @@ async def _fetch_catalog(
         # Also the escaped forms, in case an error quotes a value as repr().
         secrets = [f(v) for v in headers.values() for f in (str, _repr, _bytes_repr)]
         message = redact(f"{type(exc).__name__}: {exc}", *secrets)[:ERROR_MAX]
-        return _Failed(exc, message)
+        return _Failed(exc, message.replace("\x00", ""))  # Postgres TEXT cannot hold NUL
 
 
 def _repr(value: str) -> str:

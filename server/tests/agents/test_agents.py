@@ -52,6 +52,20 @@ async def test_name_rules_reject(app, db, name):
     assert resp.status_code == 422, name
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [{"description": "a\u0000b"}, {"config_extra": {"system_prompt": "a\u0000b"}}],
+    ids=["text-column", "jsonb-column"],
+)
+async def test_nul_in_input_is_422(app, db, extra):
+    c, _, model = await _setup(app, db)
+    config = {"model": model, **extra.pop("config_extra", {})}
+    resp = await c.post(URL, json={"name": "bot", "config": config, **extra})
+    assert resp.status_code == 422, resp.text
+    assert resp.json() == {"detail": "invalid characters in input"}
+    assert await _versions(db) == 0
+
+
 async def test_name_rules_accept_conflict_and_reuse(app, db):
     c, _, model = await _setup(app, db)
     first = await make_agent(c, "support-bot", {"model": model})

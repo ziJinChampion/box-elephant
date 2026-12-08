@@ -1,12 +1,14 @@
 import asyncio
 import os
 import uuid
+from tempfile import SpooledTemporaryFile
 
 import pytest
 from sqlalchemy import func, select
+from starlette import formparsers
 
 from box_elephant.errors import NotFound
-from box_elephant.skills import service
+from box_elephant.skills import routes, service
 from box_elephant.skills.models import Skill, SkillVersion
 from box_elephant.tenancy.scope import Principal, Scope
 from tests.factories import project_client
@@ -184,3 +186,42 @@ async def test_missing_file_field_is_422(app, db):
     c, _ = await project_client(app, db)
     resp = await c.post(URL, data={"other": "x"})
     assert resp.status_code == 422
+
+
+async def _chunks(data: bytes, sent: list[int]):
+    for i in range(0, len(data), 64 * 1024):
+        sent.append(len(data[i : i + 64 * 1024]))
+        yield data[i : i + 64 * 1024]
+
+
+async def test_chunked_oversized_upload_is_413_and_cleans_up(app, db, monkeypatch):
+    c, _ = await project_client(app, db)
+    spooled: list[SpooledTemporaryFile[bytes]] = []
+
+    def tracking_spool(*args, **kwargs):
+        spooled.append(SpooledTemporaryFile(*args, **kwargs))
+        return spooled[-1]
+
+    parsed: list[bytes] = []
+    monkeypatch.setattr(formparsers, "SpooledTemporaryFile", tracking_spool)
+    monkeypatch.setattr(routes, "parse_skill_zip", parsed.append)
+    req = c.build_request("POST", URL, files=up(os.urandom(6 * 1024 * 1024)))
+    sent: list[int] = []
+    # No Content-Length: only counting the received bytes can stop it.
+    resp = await c.post(
+        URL,
+        content=_chunks(req.read(), sent),
+        headers={"Content-Type": req.headers["Content-Type"]},
+    )
+    assert resp.status_code == 413
+    assert resp.json() == {"detail": "request body too large"}
+    assert sum(sent) <= routes.MAX_UPLOAD_BYTES + 64 * 1024  # stopped reading at the cap
+    assert parsed == []
+    assert spooled and all(f.closed for f in spooled)
+    assert (await db.execute(select(func.count()).select_from(Skill))).scalar_one() == 0
+
+
+async def test_upload_above_global_body_limit_is_accepted(app, db):
+    c, _ = await project_client(app, db)
+    resp = await c.post(URL, files=up(make_skill_zip(extra={"big.bin": os.urandom(3 * 1024**2)})))
+    assert resp.status_code == 201, resp.text

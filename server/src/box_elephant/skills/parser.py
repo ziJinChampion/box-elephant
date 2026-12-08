@@ -9,7 +9,7 @@ from typing import Any
 
 import yaml
 
-from box_elephant.errors import Invalid, TooLarge
+from box_elephant.errors import Invalid, TooLarge, json_has_nul
 
 MAX_ZIP_BYTES = 5 * 1024 * 1024
 MAX_UNPACKED_BYTES = 5 * 1024 * 1024
@@ -99,9 +99,12 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         if any(isinstance(e, yaml.AliasEvent) for e in yaml.parse(raw)):
             raise Invalid("invalid frontmatter")
         # Make it storable as JSONB: dates become strings, NaN/Infinity are rejected.
-        data = json.loads(json.dumps(yaml.safe_load(raw), default=str, allow_nan=False))
+        dumped = json.dumps(yaml.safe_load(raw), default=str, allow_nan=False)
+        data = json.loads(dumped)
     except (yaml.YAMLError, TypeError, ValueError, RecursionError):
         raise Invalid("invalid frontmatter") from None
+    if json_has_nul(dumped):  # e.g. a "\0" YAML escape; Postgres JSONB rejects \u0000
+        raise Invalid("invalid frontmatter")
     if not isinstance(data, dict):
         raise Invalid("invalid frontmatter")
     return data, "\n".join(lines[end + 1 :])
@@ -128,6 +131,8 @@ def parse_skill_zip(data: bytes) -> ParsedSkill:
         text = files["SKILL.md"].decode("utf-8")
     except UnicodeDecodeError:
         raise Invalid("SKILL.md is not valid UTF-8") from None
+    if "\x00" in text:  # Postgres TEXT cannot hold NUL
+        raise Invalid("invalid SKILL.md")
     frontmatter, instructions = _split_frontmatter(text)
     name = frontmatter.get("name")
     if not isinstance(name, str) or not _NAME.fullmatch(name):

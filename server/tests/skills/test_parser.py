@@ -201,3 +201,24 @@ def test_yaml_dates_are_stored_as_strings_but_nan_is_rejected():
     assert parse_skill_zip(make_zip({"SKILL.md": ok})).frontmatter["date"] == "2025-01-01"
     with pytest.raises(Invalid):
         parse_skill_zip(make_zip({"SKILL.md": skill_md("name: ok\ndescription: d\nx: .nan")}))
+
+
+def test_nul_in_skill_md_body_is_rejected():
+    with pytest.raises(Invalid) as e:
+        parse_skill_zip(make_zip({"SKILL.md": SKILL_MD + b"a\x00b"}))
+    assert e.value.detail == "invalid SKILL.md"
+
+
+def test_nul_in_frontmatter_is_rejected():
+    # YAML "\0" escape: no NUL byte in the file, but one in the parsed value.
+    fm = 'name: my-skill\ndescription: Does things\nextra: "a\\0b"'
+    with pytest.raises(Invalid) as e:
+        parse_skill_zip(make_zip({"SKILL.md": skill_md(fm)}))
+    assert e.value.detail == "invalid frontmatter"
+
+
+def test_literal_backslash_u0000_in_frontmatter_is_fine():
+    fm = "name: my-skill\ndescription: Does things\nextra: 'a\\u0000b'"
+    assert parse_skill_zip(make_zip({"SKILL.md": skill_md(fm)})).frontmatter["extra"] == (
+        "a\\u0000b"
+    )

@@ -10,6 +10,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import PaginatedRequestParams
 
+from box_elephant.errors import json_has_nul
 from box_elephant.outbound import BlockedDestination, guarded_client
 
 FETCH_TIMEOUT = 20.0
@@ -29,8 +30,15 @@ class CatalogTooLarge(Exception):
     pass
 
 
+class CatalogInvalid(Exception):
+    pass
+
+
 def _size(tools: list[ToolInfo]) -> int:
-    return len(json.dumps([asdict(t) for t in tools]).encode())
+    dumped = json.dumps([asdict(t) for t in tools])
+    if json_has_nul(dumped):  # cannot be stored as JSONB
+        raise CatalogInvalid("invalid tool catalog")
+    return len(dumped.encode())
 
 
 async def _fetch(url: str, headers: dict[str, str]) -> list[ToolInfo]:
