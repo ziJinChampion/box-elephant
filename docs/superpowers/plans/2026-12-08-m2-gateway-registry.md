@@ -788,3 +788,7 @@ git commit -m "feat(agents): agent registry with immutable pinned versions"
 5. `forward` 类型的 MCP server 在注册和刷新时需要调用方临时提供一次 context 才能拉到工具目录，该 context 不落库。
 6. MCP server 名和 agent 名创建后不可改，且不允许下划线，因为它们会拼进工具名。
 7. `BE_SECRET_KEY` 至少 32 个字符，否则拒绝启动。
+8. `mcp` 依赖固定为 `<2`：mcp 2.x 改用 httpx2，而出站防护目前只支持 httpx；升级前需要先把防护移植到 httpx2。
+9. 传递依赖许可：orjson（部分代码为 MPL-2.0）、certifi（MPL-2.0）、regex（CNRI-Python）不在 MIT/Apache/BSD 范围内。三者都是未经修改的传递依赖，判定可接受。
+10. agent 回滚后再发布时，新版本号取 max(version)+1。设计文档写的是 current_version+1，回滚后这样会与已有版本号冲突。
+11. 全局请求体上限 2 MiB（skill 上传另有上限），从 M6 提前到本里程碑。

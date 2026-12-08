@@ -15,6 +15,7 @@ DNS_TIMEOUT = 5.0
 
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV4_COMPAT = ipaddress.IPv6Network("::/96")
+_IPV4_TRANSLATED = ipaddress.IPv6Network("::ffff:0:0:0/96")
 # Never public: local-use NAT64 (embedding is operator-defined) and deprecated site-local.
 _ALWAYS_PRIVATE = (ipaddress.IPv6Network("64:ff9b:1::/48"), ipaddress.IPv6Network("fec0::/10"))
 
@@ -67,7 +68,7 @@ def is_public_ip(ip: str) -> bool:
         return _is_public_v4(addr.ipv4_mapped)
     if any(addr in net for net in _ALWAYS_PRIVATE):
         return False
-    if addr in _NAT64 or addr in _IPV4_COMPAT:
+    if addr in _NAT64 or addr in _IPV4_COMPAT or addr in _IPV4_TRANSLATED:
         return _is_public_v4(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
     if addr.sixtofour is not None:
         return _is_public_v4(addr.sixtofour)

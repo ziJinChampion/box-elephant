@@ -1,10 +1,20 @@
 import subprocess
 from pathlib import Path
 
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
+
+
+def test_downgrade_round_trip(app: object) -> None:
+    config = Config(str(SERVER_DIR / "alembic.ini"))
+    command.downgrade(config, "base")
+    command.upgrade(config, "head")
+    # alembic check then proves the re-created schema still matches the models.
+    test_models_and_migrations_are_in_sync(app)
 
 
 def test_models_and_migrations_are_in_sync(app: object) -> None:

@@ -41,6 +41,8 @@ from box_elephant.settings import get_settings
                 "64:ff9b::a9fe:a9fe",
                 "64:ff9b:1::808:808",
                 "::7f00:1",
+                "::ffff:0:a9fe:a9fe",
+                "::ffff:0:7f00:1",
                 "2002:a00:1::",
                 "2001:0:4136:e378:8000:63bf:f5ff:fffe",
                 "fec0::1",
@@ -50,6 +52,7 @@ from box_elephant.settings import get_settings
         ("1.1.1.1", True),
         ("2606:4700:4700::1111", True),
         ("64:ff9b::808:808", True),
+        ("::ffff:0:808:808", True),
     ],
 )
 def test_is_public_ip(ip: str, expected: bool) -> None:

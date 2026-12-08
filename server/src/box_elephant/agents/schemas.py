@@ -36,12 +36,12 @@ class McpMount(_Strict):
 
 class SkillMount(_Strict):
     skill: uuid.UUID
-    version: int | None = None  # pinned at publish
+    version: int | None = Field(default=None, ge=1)  # pinned at publish
 
 
 class SubagentMount(_Strict):
     agent: uuid.UUID
-    version: int | None = None  # pinned at publish
+    version: int | None = Field(default=None, ge=1)  # pinned at publish
     description: str = Field(min_length=1, max_length=1024)  # tells the parent when to delegate
 
 

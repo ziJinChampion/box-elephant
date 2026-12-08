@@ -140,7 +140,11 @@ async def resolve_config(
             )
             if (await db.execute(stmt)).first() is None:
                 raise Invalid(f"skill version not found: {sm.skill}@{sm.version}")
-        skills.append(sm.model_copy(update={"version": sm.version or skill.current_version}))
+        skills.append(
+            sm.model_copy(
+                update={"version": skill.current_version if sm.version is None else sm.version}
+            )
+        )
 
     subagents = []
     for am in config.subagents:
@@ -149,7 +153,11 @@ async def resolve_config(
             raise Invalid(f"agent not found: {am.agent}")
         if am.version is not None and await _find_version(db, agent.id, am.version) is None:
             raise Invalid(f"agent version not found: {am.agent}@{am.version}")
-        subagents.append(am.model_copy(update={"version": am.version or agent.current_version}))
+        subagents.append(
+            am.model_copy(
+                update={"version": agent.current_version if am.version is None else am.version}
+            )
+        )
     await _check_tree(db, scope, subagents, 1, self_agent_id, set())
 
     return config.model_copy(update={"skills": skills, "subagents": subagents})

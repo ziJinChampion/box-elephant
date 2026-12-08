@@ -60,6 +60,8 @@ def test_unknown_field_is_rejected(data):
         {"subagents": [{"agent": _u(), "description": "d"} for _ in range(21)]},
         {"subagents": [{"agent": _u(), "description": ""}]},
         {"subagents": [{"agent": _u(), "description": "x" * 1025}]},
+        {"skills": [{"skill": _u(), "version": 0}]},
+        {"subagents": [{"agent": _u(), "description": "d", "version": 0}]},
     ],
 )
 def test_bounds(extra):
