@@ -38,6 +38,21 @@ def _clear_caches() -> None:
     get_redis.cache_clear()
 
 
+TEST_SECRET_KEY = "test-secret-key-0123456789abcdef-xyz"
+
+
+@pytest.fixture
+def unit_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
+    """Settings env without containers; after setenv, call get_settings.cache_clear()."""
+    monkeypatch.setenv("BE_DATABASE_URL", "postgresql+asyncpg://unused/unused")
+    monkeypatch.setenv("BE_REDIS_URL", "redis://unused/0")
+    monkeypatch.setenv("BE_SECRET_KEY", TEST_SECRET_KEY)
+    get_settings.cache_clear()
+    yield monkeypatch
+    monkeypatch.undo()
+    get_settings.cache_clear()
+
+
 @pytest.fixture(scope="session")
 def _env() -> Iterator[None]:
     with PostgresContainer("postgres:16", driver="asyncpg") as pg, RedisContainer("redis:7") as r:
@@ -45,7 +60,7 @@ def _env() -> Iterator[None]:
         os.environ["BE_REDIS_URL"] = (
             f"redis://{r.get_container_host_ip()}:{r.get_exposed_port(6379)}/0"
         )
-        os.environ["BE_SECRET_KEY"] = "test-secret-key-0123456789abcdef-xyz"
+        os.environ["BE_SECRET_KEY"] = TEST_SECRET_KEY
         _clear_caches()
         command.upgrade(Config(str(ALEMBIC_INI)), "head")
         yield
