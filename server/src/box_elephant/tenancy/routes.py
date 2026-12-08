@@ -187,7 +187,9 @@ async def list_api_keys(db: SessionDep, scope: KeyManager) -> list[ApiKeyOut]:
 
 @router.post("/api-keys", status_code=201)
 async def create_api_key(body: ApiKeyCreate, db: SessionDep, scope: KeyManager) -> ApiKeyCreated:
-    key, plain = await service.create_api_key(db, scope.project_id, body.name)
+    user_id = scope.principal.user_id
+    assert user_id is not None  # _key_manager rejects API-key principals
+    key, plain = await service.create_api_key(db, scope.project_id, body.name, user_id)
     return ApiKeyCreated(id=key.id, name=key.name, prefix=key.prefix, key=plain)
 
 

@@ -297,3 +297,50 @@ async def test_invite_url_and_expiry(app, db):
     assert body["invite_url"].startswith(get_settings().base_url + "/accept-invite?token=")
     expires = datetime.fromisoformat(body["expires_at"])
     assert abs(expires - (datetime.now(UTC) + timedelta(days=7))) < timedelta(minutes=1)
+
+
+async def test_removed_owner_api_keys_stop_working(app, db):
+    from box_elephant.tenancy.models import Org
+    from tests.factories import api_key_client
+
+    a, project = await project_client(app, db)
+    org = await db.get(Org, project.org_id)
+    b, _ = await project_client(app, db, role="owner", org=org)
+    key_a = await api_key_client(app, a)
+    key_b = await api_key_client(app, b)
+    # API keys reach the route and are refused there (owner-only), not at authentication.
+    assert (await key_b.get("/api/v1/api-keys")).status_code == 403
+    b_id = (await b.get("/api/v1/auth/me")).json()["user"]["id"]
+    assert (await a.delete(f"/api/v1/orgs/{org.id}/members/{b_id}")).status_code == 204
+    assert (await key_b.get("/api/v1/api-keys")).status_code == 401
+    assert (await key_a.get("/api/v1/api-keys")).status_code == 403
+
+
+async def test_removing_member_keeps_their_keys_in_other_orgs(app, db):
+    import uuid
+
+    from box_elephant.tenancy.models import Membership, Org, Project
+    from tests.factories import _new_client, api_key_client
+
+    u_in_x, project_x = await project_client(app, db)
+    org_x = await db.get(Org, project_x.org_id)
+    other_owner, _ = await project_client(app, db, role="owner", org=org_x)
+    u_id = (await u_in_x.get("/api/v1/auth/me")).json()["user"]["id"]
+
+    org_y = Org(name="Y")
+    db.add(org_y)
+    await db.flush()
+    project_y = Project(org_id=org_y.id, name="Default")
+    db.add_all([project_y, Membership(org_id=org_y.id, user_id=uuid.UUID(u_id), role="owner")])
+    await db.commit()
+    u_in_y = _new_client(app)
+    u_in_y.cookies = u_in_x.cookies
+    u_in_y.headers["X-Project-Id"] = str(project_y.id)
+
+    key_x = await api_key_client(app, u_in_x)
+    key_y = await api_key_client(app, u_in_y)
+    assert (
+        await other_owner.delete(f"/api/v1/orgs/{org_x.id}/members/{u_id}")
+    ).status_code == 204
+    assert (await key_x.get("/api/v1/api-keys")).status_code == 401
+    assert (await key_y.get("/api/v1/api-keys")).status_code == 403

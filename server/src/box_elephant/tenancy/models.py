@@ -59,3 +59,6 @@ class ApiKey(IdMixin, ProjectScoped, Base):
     prefix: Mapped[str]
     key_hash: Mapped[str] = mapped_column(unique=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True
+    )

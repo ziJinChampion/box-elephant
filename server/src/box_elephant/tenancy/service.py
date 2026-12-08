@@ -83,9 +83,17 @@ async def list_api_keys(db: AsyncSession, project_id: uuid.UUID) -> list[ApiKey]
     )
 
 
-async def create_api_key(db: AsyncSession, project_id: uuid.UUID, name: str) -> tuple[ApiKey, str]:
+async def create_api_key(
+    db: AsyncSession, project_id: uuid.UUID, name: str, created_by: uuid.UUID
+) -> tuple[ApiKey, str]:
     plain, key_hash = new_token(API_KEY_PREFIX)
-    key = ApiKey(project_id=project_id, name=name, prefix=plain[:8], key_hash=key_hash)
+    key = ApiKey(
+        project_id=project_id,
+        name=name,
+        prefix=plain[:8],
+        key_hash=key_hash,
+        created_by=created_by,
+    )
     db.add(key)
     await db.flush()
     return key, plain
@@ -191,6 +199,12 @@ async def remove_member(db: AsyncSession, org_id: uuid.UUID, user_id: uuid.UUID)
         email = (await db.execute(select(User.email).where(User.id == user_id))).scalar_one()
         await db.execute(pending.where(Invite.email == email))
     await db.execute(delete(Session).where(Session.user_id == user_id))
+    await db.execute(
+        delete(ApiKey).where(
+            ApiKey.created_by == user_id,
+            ApiKey.project_id.in_(select(Project.id).where(Project.org_id == org_id)),
+        )
+    )
 
 
 async def create_invite(
