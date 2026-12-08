@@ -48,7 +48,13 @@ async def project_client(
     role: Role = "owner",
     email: str | None = None,
     org: Org | None = None,
+    project: Project | None = None,
 ) -> tuple[httpx.AsyncClient, Project]:
+    """New user with `role` in `org` (a fresh org if omitted), sending `X-Project-Id` of
+    `project` (the org's first project if omitted). `project` must belong to `org`."""
+    if project is not None:
+        org = org or await db.get(Org, project.org_id)
+        assert org is not None and project.org_id == org.id, "project must belong to org"
     user = await make_user(db, email or f"{uuid.uuid4().hex}@example.com")
     if org is None:
         org = Org(name=f"org-{uuid.uuid4().hex[:8]}")
@@ -56,7 +62,7 @@ async def project_client(
         await db.flush()
         project = Project(org_id=org.id, name="Default")
         db.add(project)
-    else:
+    elif project is None:
         project = (
             await db.execute(
                 select(Project)
