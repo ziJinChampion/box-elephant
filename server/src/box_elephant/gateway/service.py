@@ -3,10 +3,12 @@ import time
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from typing import Literal
 
 from langchain_core.language_models import BaseChatModel, LanguageModelInput
 from langchain_core.messages import BaseMessage
 from langchain_core.runnables import RunnableWithFallbacks
+from sqlalchemy import Select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +30,11 @@ from box_elephant.tenancy.scope import Scope, scoped
 MAX_FALLBACKS = 3
 TEST_TIMEOUT = 30.0
 ERROR_MAX = 300
+
+# Archiving takes FOR UPDATE on the row; anything that starts referencing a row takes FOR KEY
+# SHARE on it. The two conflict (so archive-vs-reference races serialise and the loser re-checks
+# against the committed state), while concurrent referencers and ordinary updates do not.
+Lock = Literal["archive", "reference"] | None
 
 ChatModel = BaseChatModel | RunnableWithFallbacks[LanguageModelInput, BaseMessage]
 
@@ -51,14 +58,21 @@ async def list_providers(db: AsyncSession, scope: Scope) -> Sequence[ModelProvid
     )
 
 
-async def get_provider(db: AsyncSession, scope: Scope, provider_id: uuid.UUID) -> ModelProvider:
-    provider = (
-        await db.execute(
-            scoped(ModelProvider, scope).where(
-                ModelProvider.id == provider_id, ModelProvider.archived_at.is_(None)
-            )
-        )
-    ).scalar_one_or_none()
+def _locked[T](stmt: Select[T], lock: Lock) -> Select[T]:
+    if lock is None:
+        return stmt
+    return stmt.with_for_update(
+        read=lock == "reference", key_share=lock == "reference"
+    ).execution_options(populate_existing=True)
+
+
+async def get_provider(
+    db: AsyncSession, scope: Scope, provider_id: uuid.UUID, *, lock: Lock = None
+) -> ModelProvider:
+    stmt = scoped(ModelProvider, scope).where(
+        ModelProvider.id == provider_id, ModelProvider.archived_at.is_(None)
+    )
+    provider = (await db.execute(_locked(stmt, lock))).scalar_one_or_none()
     if provider is None:
         raise NotFound("provider not found")
     return provider
@@ -102,7 +116,7 @@ async def update_provider(
 
 
 async def archive_provider(db: AsyncSession, scope: Scope, provider_id: uuid.UUID) -> None:
-    provider = await get_provider(db, scope, provider_id)
+    provider = await get_provider(db, scope, provider_id, lock="archive")
     in_use = (
         await db.execute(
             scoped(Model, scope)
@@ -125,12 +139,11 @@ async def list_models(db: AsyncSession, scope: Scope) -> Sequence[Model]:
     return (await db.execute(stmt.order_by(Model.created_at, Model.id))).scalars().all()
 
 
-async def get_model(db: AsyncSession, scope: Scope, model_id: uuid.UUID) -> Model:
-    model = (
-        await db.execute(
-            scoped(Model, scope).where(Model.id == model_id, Model.archived_at.is_(None))
-        )
-    ).scalar_one_or_none()
+async def get_model(
+    db: AsyncSession, scope: Scope, model_id: uuid.UUID, *, lock: Lock = None
+) -> Model:
+    stmt = scoped(Model, scope).where(Model.id == model_id, Model.archived_at.is_(None))
+    model = (await db.execute(_locked(stmt, lock))).scalar_one_or_none()
     if model is None:
         raise NotFound("model not found")
     return model
@@ -146,15 +159,8 @@ async def _check_fallbacks(
     if self_id in fallbacks:
         raise Invalid("model cannot be its own fallback")
     if fallbacks:
-        found = (
-            (
-                await db.execute(
-                    scoped(Model, scope).where(Model.id.in_(fallbacks), Model.archived_at.is_(None))
-                )
-            )
-            .scalars()
-            .all()
-        )
+        stmt = scoped(Model, scope).where(Model.id.in_(fallbacks), Model.archived_at.is_(None))
+        found = (await db.execute(_locked(stmt, "reference"))).scalars().all()
         if len(found) != len(fallbacks):
             raise Invalid("fallback model not found")
     return [str(f) for f in fallbacks]
@@ -162,7 +168,7 @@ async def _check_fallbacks(
 
 async def create_model(db: AsyncSession, scope: Scope, body: ModelCreate) -> Model:
     try:
-        await get_provider(db, scope, body.provider_id)
+        await get_provider(db, scope, body.provider_id, lock="reference")
     except NotFound:
         raise Invalid("provider not found") from None
     model = Model(
@@ -192,7 +198,7 @@ async def update_model(
 
 
 async def archive_model(db: AsyncSession, scope: Scope, model_id: uuid.UUID) -> None:
-    model = await get_model(db, scope, model_id)
+    model = await get_model(db, scope, model_id, lock="archive")
     referenced = (
         await db.execute(
             scoped(Model, scope)
@@ -282,16 +288,20 @@ async def _close(chat: ChatModel) -> None:
 async def test_model(db: AsyncSession, scope: Scope, model_id: uuid.UUID) -> TestResult:
     await get_model(db, scope, model_id)  # unknown model is a 404, not a failed test
     secrets: list[str] = []
-    chat: ChatModel | None = None
+    try:
+        chat = await _chat_model(db, scope, model_id, None, secrets)
+    except Invalid as exc:  # undecryptable secret, unusable config
+        return TestResult(ok=False, latency_ms=None, error=exc.detail)
+    # Return the pooled DB connection before the outbound call (up to TEST_TIMEOUT), so slow
+    # tenant endpoints cannot exhaust the pool.
+    await db.commit()
     try:
         async with asyncio.timeout(TEST_TIMEOUT):
-            chat = await _chat_model(db, scope, model_id, None, secrets)
             start = time.monotonic()
             await chat.ainvoke("ping")
     except Exception as exc:
         error = redact(f"{type(exc).__name__}: {exc}", *secrets)[:ERROR_MAX]
         return TestResult(ok=False, latency_ms=None, error=error)
     finally:
-        if chat is not None:
-            await _close(chat)
+        await _close(chat)
     return TestResult(ok=True, latency_ms=int((time.monotonic() - start) * 1000), error=None)

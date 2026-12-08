@@ -15,6 +15,8 @@ from pydantic import SecretStr
 
 from box_elephant.outbound import BlockedDestination, guarded_client
 
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # per HTTP response from a tenant endpoint
+
 
 @dataclass(frozen=True)
 class ProviderConfig:
@@ -52,7 +54,7 @@ def _openai_compatible(config: ProviderConfig, model: str, params: dict[str, Any
         model=model,
         api_key=_secret(config.api_key or "not-needed"),
         base_url=config.base_url,
-        http_async_client=guarded_client(),
+        http_async_client=guarded_client(max_response_bytes=MAX_RESPONSE_BYTES),
         http_client=httpx.Client(transport=_NoSyncTransport()),
         **params,
     )

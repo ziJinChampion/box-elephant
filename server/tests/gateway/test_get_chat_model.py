@@ -1,9 +1,14 @@
 import uuid
+from typing import Any
 
 import httpx
 import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from sqlalchemy import update
 
+from box_elephant.db import get_engine
 from box_elephant.errors import Invalid, NotFound
 from box_elephant.gateway import service
 from box_elephant.gateway.models import ModelProvider
@@ -200,7 +205,9 @@ async def test_test_endpoint_redacts_secret_and_truncates(app, db, monkeypatch):
 async def test_openai_compatible_builder_uses_guarded_client(unit_env):
     builder = PROVIDER_BUILDERS["openai_compatible"]
     chat = builder(ProviderConfig("openai_compatible", "http://127.0.0.1:9/v1", None), "m", {})
-    assert isinstance(chat.root_async_client._client._transport, GuardedTransport)
+    transport = chat.root_async_client._client._transport
+    assert isinstance(transport, GuardedTransport)
+    assert transport._max_response_bytes == 32 * 1024 * 1024
     # Each build gets its own client.
     other = builder(ProviderConfig("openai_compatible", "http://127.0.0.1:9/v1", None), "m", {})
     assert other.root_async_client._client is not chat.root_async_client._client
@@ -246,3 +253,31 @@ async def test_test_endpoint_closes_built_clients(app, db, monkeypatch):
     assert resp.json()["ok"] is False
     assert len(built) == 2
     assert all(chat.root_async_client._client.is_closed for chat in built)
+
+
+class _PoolProbe(BaseChatModel):
+    """Records how many pooled DB connections are checked out while the model is called."""
+
+    seen: list[int]
+
+    @property
+    def _llm_type(self) -> str:
+        return "probe"
+
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> ChatResult:
+        raise NotImplementedError
+
+    async def _agenerate(
+        self, messages: list[BaseMessage], *args: Any, **kwargs: Any
+    ) -> ChatResult:
+        self.seen.append(get_engine().pool.checkedout())
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="pong"))])
+
+
+async def test_test_endpoint_holds_no_db_connection_during_call(app, db, monkeypatch):
+    c, _, _, ids = await _setup(app, db, ("a", []))
+    probe = _PoolProbe(seen=[])
+    _by_model_id(monkeypatch, {"a": probe})
+    resp = await c.post(f"/api/v1/models/{ids['a']}/test")
+    assert resp.json()["ok"] is True
+    assert probe.seen == [0]

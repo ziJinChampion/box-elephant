@@ -1,11 +1,19 @@
+import asyncio
 import uuid
 
+import httpx
 import pytest
 
+from box_elephant.gateway import service
+from box_elephant.tenancy.scope import Principal, Scope
 from tests.factories import project_client
 
 URL = "/api/v1/models"
 PROVIDERS = "/api/v1/model-providers"
+
+
+def _scope(project) -> Scope:
+    return Scope(project.id, project.org_id, "owner", Principal(None, None))
 
 
 async def _provider(c, name="p") -> str:
@@ -152,3 +160,36 @@ async def test_patch_duplicate_name_with_fallbacks_is_409(app, db):
     mid = await _model(c, pid, "m")
     resp = await c.patch(f"{URL}/{mid}", json={"name": "taken", "fallbacks": [backup]})
     assert resp.status_code == 409 and resp.json() == {"detail": "name already exists"}
+
+
+async def _racing(c, db, hold, request) -> httpx.Response:
+    """Run `hold` (an archive, left uncommitted so it keeps its row lock), start `request`,
+    then commit: the request must wait for the lock and see the archived row."""
+    await hold
+    task = asyncio.create_task(request)
+    try:
+        await asyncio.sleep(0.2)
+        assert not task.done()  # blocked on the row lock
+    finally:
+        await db.commit()
+    return await task
+
+
+async def test_create_model_waits_for_concurrent_provider_archive(app, db):
+    c, project = await project_client(app, db)
+    pid = await _provider(c)
+    hold = service.archive_provider(db, _scope(project), uuid.UUID(pid))
+    resp = await _racing(
+        c, db, hold, c.post(URL, json={"provider_id": pid, "name": "m", "model_id": "x"})
+    )
+    assert resp.status_code == 422 and resp.json() == {"detail": "provider not found"}
+
+
+async def test_fallback_reference_waits_for_concurrent_model_archive(app, db):
+    c, project = await project_client(app, db)
+    pid = await _provider(c)
+    gone = await _model(c, pid, "gone")
+    hold = service.archive_model(db, _scope(project), uuid.UUID(gone))
+    body = {"provider_id": pid, "name": "main", "model_id": "x", "fallbacks": [gone]}
+    resp = await _racing(c, db, hold, c.post(URL, json=body))
+    assert resp.status_code == 422 and resp.json() == {"detail": "fallback model not found"}
