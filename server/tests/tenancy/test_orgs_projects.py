@@ -339,8 +339,6 @@ async def test_removing_member_keeps_their_keys_in_other_orgs(app, db):
 
     key_x = await api_key_client(app, u_in_x)
     key_y = await api_key_client(app, u_in_y)
-    assert (
-        await other_owner.delete(f"/api/v1/orgs/{org_x.id}/members/{u_id}")
-    ).status_code == 204
+    assert (await other_owner.delete(f"/api/v1/orgs/{org_x.id}/members/{u_id}")).status_code == 204
     assert (await key_x.get("/api/v1/api-keys")).status_code == 401
     assert (await key_y.get("/api/v1/api-keys")).status_code == 403
