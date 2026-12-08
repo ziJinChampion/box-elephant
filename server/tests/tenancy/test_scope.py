@@ -137,24 +137,24 @@ async def test_api_key_touch_survives_request_failure_without_committing_request
 
     owner, _ = await project_client(app, db)
     key_client = await api_key_client(app, owner)
-    commits, connections = [], []
-    real_commit, real_connection = AsyncSession.commit, AsyncSession.connection
+    commits, executes = [], []
+    real_commit, real_execute = AsyncSession.commit, AsyncSession.execute
 
     async def spy_commit(self, *a, **k):
         commits.append(1)
         return await real_commit(self, *a, **k)
 
-    async def spy_connection(self, *a, **k):
-        connections.append(1)
-        return await real_connection(self, *a, **k)
+    async def spy_execute(self, *a, **k):
+        executes.append(1)
+        return await real_execute(self, *a, **k)
 
-    monkeypatch.setattr(AsyncSession, "commit", spy_commit)
-    monkeypatch.setattr(AsyncSession, "connection", spy_connection)
-    # API keys cannot manage API keys -> 403 after the scope dependency has run.
-    assert (await key_client.get(URL)).status_code == 403
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(AsyncSession, "commit", spy_commit)
+        m.setattr(AsyncSession, "execute", spy_execute)
+        # API keys cannot manage API keys -> 403 from the dependency, before any handler runs.
+        assert (await key_client.get(URL)).status_code == 403
     assert commits == [], "request session must not be committed on the API-key path"
-    assert connections == [], "API-key path must not acquire a request-session connection"
+    assert executes == [], "API-key path must not use the request session"
     db.expire_all()
     last_used = (await db.execute(select(ApiKey.last_used_at))).scalar_one()
     assert last_used is not None
