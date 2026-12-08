@@ -2,14 +2,17 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, exists, select, text
+from sqlalchemy import delete, exists, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from box_elephant.tenancy.models import ApiKey, Membership, Org, Project, Session, User
+from box_elephant.tenancy.models import ApiKey, Invite, Membership, Org, Project, Session, User
 from box_elephant.tenancy.security import (
     API_KEY_PREFIX,
+    INVITE_PREFIX,
     SESSION_PREFIX,
     hash_password,
+    hash_token,
     new_token,
     normalize_email,
     verify_password,
@@ -94,3 +97,162 @@ async def delete_api_key(db: AsyncSession, project_id: uuid.UUID, key_id: uuid.U
         .returning(ApiKey.id)
     )
     return deleted.scalar_one_or_none() is not None
+
+
+INVITE_TTL = timedelta(days=7)
+
+
+class Conflict(Exception):
+    pass
+
+
+class NotFound(Exception):
+    pass
+
+
+class LastOwner(Exception):
+    pass
+
+
+class BadCredentials(Exception):
+    pass
+
+
+async def list_projects(db: AsyncSession, org_id: uuid.UUID) -> list[Project]:
+    return list(
+        (
+            await db.execute(
+                select(Project).where(Project.org_id == org_id).order_by(Project.created_at)
+            )
+        ).scalars()
+    )
+
+
+async def create_project(db: AsyncSession, org_id: uuid.UUID, name: str) -> Project:
+    project = Project(org_id=org_id, name=name)
+    db.add(project)
+    try:
+        await db.flush()
+    except IntegrityError:
+        raise Conflict from None
+    return project
+
+
+async def delete_project(db: AsyncSession, org_id: uuid.UUID, project_id: uuid.UUID) -> bool:
+    deleted = await db.execute(
+        delete(Project)
+        .where(Project.id == project_id, Project.org_id == org_id)
+        .returning(Project.id)
+    )
+    return deleted.scalar_one_or_none() is not None
+
+
+async def list_members(db: AsyncSession, org_id: uuid.UUID) -> list[tuple[User, str]]:
+    rows = await db.execute(
+        select(User, Membership.role)
+        .join(Membership, Membership.user_id == User.id)
+        .where(Membership.org_id == org_id)
+        .order_by(Membership.created_at)
+    )
+    return [(u, r) for u, r in rows.all()]
+
+
+async def remove_member(db: AsyncSession, org_id: uuid.UUID, user_id: uuid.UUID) -> None:
+    # Lock all owner rows so concurrent removals serialise on the owner count.
+    owners = list(
+        (
+            await db.execute(
+                select(Membership.user_id)
+                .where(Membership.org_id == org_id, Membership.role == "owner")
+                .with_for_update()
+            )
+        ).scalars()
+    )
+    target = (
+        await db.execute(
+            select(Membership)
+            .where(Membership.org_id == org_id, Membership.user_id == user_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if target is None:
+        raise NotFound
+    if target.role == "owner" and len(owners) <= 1:
+        raise LastOwner
+    await db.delete(target)
+    await db.execute(delete(Session).where(Session.user_id == user_id))
+
+
+async def create_invite(
+    db: AsyncSession, org_id: uuid.UUID, email: str, role: str
+) -> tuple[str, datetime]:
+    is_member = (
+        await db.execute(
+            select(
+                exists()
+                .where(Membership.user_id == User.id, Membership.org_id == org_id)
+                .where(User.email == email)
+            )
+        )
+    ).scalar_one()
+    if is_member:
+        raise Conflict
+    plain, token_hash = new_token(INVITE_PREFIX)
+    expires_at = datetime.now(UTC) + INVITE_TTL
+    db.add(
+        Invite(org_id=org_id, email=email, role=role, token_hash=token_hash, expires_at=expires_at)
+    )
+    await db.flush()
+    return plain, expires_at
+
+
+async def accept_invite(db: AsyncSession, token: str, password: str) -> tuple[User, uuid.UUID]:
+    invite = (
+        await db.execute(
+            select(Invite)
+            .where(
+                Invite.token_hash == hash_token(token),
+                Invite.accepted_at.is_(None),
+                Invite.expires_at > func.now(),
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if invite is None:
+        raise NotFound
+    user = (await db.execute(select(User).where(User.email == invite.email))).scalar_one_or_none()
+    if user is None:
+        user = User(email=invite.email, password_hash=hash_password(password))
+        db.add(user)
+        try:
+            await db.flush()
+        except IntegrityError:
+            raise Conflict from None
+    elif not verify_password(password, user.password_hash):
+        raise BadCredentials
+    already = (
+        await db.execute(
+            select(
+                exists().where(Membership.org_id == invite.org_id, Membership.user_id == user.id)
+            )
+        )
+    ).scalar_one()
+    if not already:
+        db.add(Membership(org_id=invite.org_id, user_id=user.id, role=invite.role))
+    invite.accepted_at = datetime.now(UTC)
+    await db.flush()
+    return user, invite.org_id
+
+
+async def signup(
+    db: AsyncSession, email: str, password: str, org_name: str
+) -> tuple[User, Org, Project]:
+    password_hash = hash_password(password)
+    user = User(email=normalize_email(email), password_hash=password_hash)
+    db.add(user)
+    try:
+        await db.flush()
+    except IntegrityError:
+        raise Conflict from None
+    org, project = await create_org_with_owner(db, user, org_name)
+    return user, org, project
