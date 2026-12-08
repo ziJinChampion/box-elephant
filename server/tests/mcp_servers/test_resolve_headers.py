@@ -61,7 +61,7 @@ def test_catalog_hash_ignores_order():
 
 def test_forward_context_value_must_be_a_field_value(unit_env):
     server = _forward({"header": "Authorization", "context_key": "token", "required": True})
-    for bad in ["Bearer x\n", "a\rb", "\x00", "café"]:
+    for bad in ["Bearer x\n", "a\rb", "\x00", "café", " lead", "trail ", "tab\t"]:
         with pytest.raises(Invalid, match="^invalid context value: token$"):
             resolve_headers(server, {"token": bad})
     assert resolve_headers(server, {"token": "Bearer a\tb"}) == {"Authorization": "Bearer a\tb"}

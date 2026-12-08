@@ -373,13 +373,14 @@ async def test_forward_context_value_with_newline_is_422(app, db, mcp_server):
     assert await _count(db) == 1
 
 
-async def test_static_header_value_with_nul_is_422(app, db):
+@pytest.mark.parametrize("value", ["s3cret\x00", "s3cret ", "\ts3cret"])
+async def test_static_header_value_with_nul_is_422(app, db, value):
     c, _ = await project_client(app, db)
     body = {
         "name": "srv",
         "url": "http://127.0.0.1:9/",
         "auth_type": "static_headers",
-        "headers": {"X-Key": "s3cret\x00"},
+        "headers": {"X-Key": value},
     }
     resp = await c.post(URL, json=body)
     assert resp.status_code == 422

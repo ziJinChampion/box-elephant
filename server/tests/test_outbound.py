@@ -299,3 +299,21 @@ async def test_response_byte_cap_allows_body_within_limit(unit_env: pytest.Monke
     mock = httpx.MockTransport(lambda r: httpx.Response(200, content=_chunks(2, 1000)))
     async with httpx.AsyncClient(transport=GuardedTransport(lambda: mock, 2000)) as c:
         assert len((await c.get("http://127.0.0.1:9/")).content) == 2000
+
+
+async def test_response_byte_cap_forces_identity_encoding(unit_env: pytest.MonkeyPatch) -> None:
+    rec = Recorder()
+    transport = GuardedTransport(lambda: rec.transport, max_response_bytes=100)
+    async with httpx.AsyncClient(transport=transport) as c:
+        resp = await c.get("http://127.0.0.1:9/", headers={"Accept-Encoding": "gzip"})
+    assert rec.requests[0].headers["accept-encoding"] == "identity"
+    assert resp.request.headers["accept-encoding"] == "gzip"  # caller's request untouched
+
+
+async def test_response_byte_cap_rejects_encoded_body(unit_env: pytest.MonkeyPatch) -> None:
+    gzipped = httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=b"x")
+    rec = Recorder(gzipped)
+    transport = GuardedTransport(lambda: rec.transport, max_response_bytes=100)
+    async with httpx.AsyncClient(transport=transport) as c:
+        with pytest.raises(ResponseTooLarge):
+            await c.get("http://127.0.0.1:9/")

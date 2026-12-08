@@ -36,8 +36,8 @@ class ResponseTooLarge(Exception):
 
 
 class _CappedStream(httpx.AsyncByteStream):
-    # ponytail: counts bytes as received from the wire; a compressed body can still decode
-    # larger. Cap decoded bytes too if a caller needs that.
+    # Counts wire bytes; GuardedTransport only uses it on identity-encoded responses, so
+    # httpx's content decoding cannot expand the body past the cap.
     def __init__(self, inner: httpx.AsyncByteStream, limit: int) -> None:
         self._inner = inner
         self._limit = limit
@@ -127,10 +127,25 @@ class GuardedTransport(httpx.AsyncBaseTransport):
         self._max_response_bytes = max_response_bytes
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        response = await self._handle(request)
-        if self._max_response_bytes is not None:
-            assert isinstance(response.stream, httpx.AsyncByteStream)
-            response.stream = _CappedStream(response.stream, self._max_response_bytes)
+        if self._max_response_bytes is None:
+            return await self._handle(request)
+        # Compressed bodies are decoded above the transport and could blow past the cap.
+        headers = request.headers.copy()
+        headers["Accept-Encoding"] = "identity"
+        capped = httpx.Request(
+            request.method,
+            request.url,
+            headers=headers,
+            stream=request.stream,
+            extensions=request.extensions,
+        )
+        response = await self._handle(capped)
+        response.request = request
+        if response.headers.get("Content-Encoding", "").strip().lower() not in ("", "identity"):
+            await response.aclose()
+            raise ResponseTooLarge
+        assert isinstance(response.stream, httpx.AsyncByteStream)
+        response.stream = _CappedStream(response.stream, self._max_response_bytes)
         return response
 
     async def _handle(self, request: httpx.Request) -> httpx.Response:

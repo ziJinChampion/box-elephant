@@ -23,7 +23,8 @@ MAX_AUTH_ITEMS = 20
 _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 # Field value: visible ASCII, SP and HTAB only. Anything else makes h11 raise an error that
 # quotes the value (escaped, so redact() would miss it).
-_FIELD_VALUE = re.compile(r"[\x20-\x7e\t]*")
+# No SP/HTAB at either end: h11 rejects those too.
+_FIELD_VALUE = re.compile(r"(?:[\x21-\x7e](?:[\x20-\x7e\t]*[\x21-\x7e])?)?")
 _FORBIDDEN_HEADERS = frozenset(
     {
         "host",
@@ -188,15 +189,18 @@ async def list_servers(db: AsyncSession, scope: Scope) -> Sequence[McpServer]:
     return (await db.execute(stmt.order_by(McpServer.created_at, McpServer.id))).scalars().all()
 
 
-async def get_server(db: AsyncSession, scope: Scope, server_id: uuid.UUID) -> McpServer:
-    server = (
-        await db.execute(
-            scoped(McpServer, scope)
-            .where(McpServer.id == server_id, McpServer.archived_at.is_(None))
-            # Re-read even if the row is already in the session (state may predate a fetch).
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
+async def get_server(
+    db: AsyncSession, scope: Scope, server_id: uuid.UUID, *, lock: bool = False
+) -> McpServer:
+    stmt = (
+        scoped(McpServer, scope)
+        .where(McpServer.id == server_id, McpServer.archived_at.is_(None))
+        # Re-read even if the row is already in the session (state may predate a fetch).
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    server = (await db.execute(stmt)).scalar_one_or_none()
     if server is None:
         raise NotFound("mcp server not found")
     return server
@@ -251,7 +255,7 @@ async def update_server(
     before = _connection_config(server)
     result = await _fetch_catalog(db, staged, body.context)
     _reject_blocked(result)
-    server = await get_server(db, scope, server_id)
+    server = await get_server(db, scope, server_id, lock=True)
     if _connection_config(server) != before:
         raise Conflict("mcp server was modified concurrently")
     server.url, server.auth_type = staged.url, staged.auth_type
@@ -271,7 +275,7 @@ async def refresh(
     server = await get_server(db, scope, server_id)
     before = _connection_config(server)
     result = await _fetch_catalog(db, server, context)
-    server = await get_server(db, scope, server_id)
+    server = await get_server(db, scope, server_id, lock=True)
     # A fetch made with a since-replaced url/auth would record the wrong catalog: drop it.
     if _connection_config(server) == before:
         _record(server, result)
