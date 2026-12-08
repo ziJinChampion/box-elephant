@@ -26,3 +26,9 @@ def test_new_token_returns_plaintext_and_matching_hash() -> None:
 
 def test_tokens_are_unique() -> None:
     assert s.new_token("be_")[0] != s.new_token("be_")[0]
+
+
+async def test_async_password_roundtrip() -> None:
+    h = await s.hash_password_async("correct horse")
+    assert await s.verify_password_async("correct horse", h) is True
+    assert await s.verify_password_async("wrong", h) is False

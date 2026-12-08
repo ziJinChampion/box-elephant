@@ -13,10 +13,11 @@ from box_elephant.tenancy.security import (
     INVITE_PREFIX,
     SESSION_PREFIX,
     hash_password,
+    hash_password_async,
     hash_token,
     new_token,
     normalize_email,
-    verify_password,
+    verify_password_async,
 )
 
 SETUP_LOCK_ID = 727002
@@ -38,10 +39,13 @@ async def create_org_with_owner(db: AsyncSession, user: User, org_name: str) -> 
 
 
 async def run_setup(db: AsyncSession, email: str, password: str) -> tuple[User, Org, Project]:
-    password_hash = hash_password(password)
+    already = select(exists().select_from(User))
+    if (await db.execute(already)).scalar_one():  # cheap refusal before the costly hash
+        raise SetupAlreadyDone
+    password_hash = await hash_password_async(password)
     # Serialises concurrent setups; released when the request transaction commits/rolls back.
     await db.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": SETUP_LOCK_ID})
-    if (await db.execute(select(exists().select_from(User)))).scalar_one():
+    if (await db.execute(already)).scalar_one():
         raise SetupAlreadyDone
     user = User(email=normalize_email(email), password_hash=password_hash)
     db.add(user)
@@ -68,9 +72,11 @@ async def authenticate(db: AsyncSession, email: str, password: str) -> User | No
         await db.execute(select(User).where(User.email == normalize_email(email)))
     ).scalar_one_or_none()
     if user is None:
-        verify_password(password, _DUMMY_HASH)  # equalise timing with the real-user path
+        await verify_password_async(
+            password, _DUMMY_HASH
+        )  # equalise timing with the real-user path
         return None
-    return user if verify_password(password, user.password_hash) else None
+    return user if await verify_password_async(password, user.password_hash) else None
 
 
 async def list_api_keys(db: AsyncSession, project_id: uuid.UUID) -> list[ApiKey]:
@@ -251,7 +257,7 @@ async def accept_invite(
         raise NotFound
     user = (await db.execute(select(User).where(User.email == invite.email))).scalar_one_or_none()
     if user is None:
-        user = User(email=invite.email, password_hash=hash_password(password))
+        user = User(email=invite.email, password_hash=await hash_password_async(password))
         db.add(user)
         try:
             await db.flush()
@@ -259,7 +265,7 @@ async def accept_invite(
             raise Conflict from None
     else:
         await throttle(invite.email)  # only the existing-account path checks a password
-        if not verify_password(password, user.password_hash):
+        if not await verify_password_async(password, user.password_hash):
             raise BadCredentials
     already = (
         await db.execute(
@@ -278,7 +284,7 @@ async def accept_invite(
 async def signup(
     db: AsyncSession, email: str, password: str, org_name: str
 ) -> tuple[User, Org, Project]:
-    password_hash = hash_password(password)
+    password_hash = await hash_password_async(password)
     user = User(email=normalize_email(email), password_hash=password_hash)
     db.add(user)
     try:

@@ -145,3 +145,23 @@ async def test_successful_login_resets_throttle(client):
     client.cookies.clear()
     for _ in range(10):
         assert (await client.post("/api/v1/auth/login", json=bad)).status_code == 401
+
+
+async def test_setup_after_setup_does_not_hash(client, monkeypatch):
+    from box_elephant.tenancy import security
+
+    assert (await client.post("/api/v1/setup", json=CREDS)).status_code == 201
+
+    def boom(*_args: object) -> str:
+        raise AssertionError("setup hashed a password after setup was done")
+
+    async def boom_async(*_args: object) -> str:
+        boom()
+        return ""
+
+    monkeypatch.setattr(security, "hash_password", boom)
+    monkeypatch.setattr(security, "hash_password_async", boom_async)
+    resp = await client.post(
+        "/api/v1/setup", json={"email": "b@example.com", "password": "password123"}
+    )
+    assert resp.status_code == 409
