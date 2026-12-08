@@ -81,6 +81,7 @@ async def test_invite_existing_user_requires_their_password(app, db, client):
         "/api/v1/auth/accept-invite", json={"token": token, "password": "wrong-password"}
     )
     assert bad.status_code == 401
+    assert bad.json() == {"detail": "invalid credentials"}
     ok = await client.post(
         "/api/v1/auth/accept-invite", json={"token": token, "password": "password123"}
     )
@@ -175,3 +176,124 @@ async def test_signup_when_enabled_creates_isolated_org(app, db, client, monkeyp
     finally:
         monkeypatch.delenv("BE_ALLOW_SIGNUP")
         get_settings.cache_clear()
+
+
+async def _accept(client, token, password="password123"):
+    return await client.post(
+        "/api/v1/auth/accept-invite", json={"token": token, "password": password}
+    )
+
+
+async def test_accept_invite_password_guessing_is_throttled(app, db, client):
+    owner, _ = await project_client(app, db)
+    await project_client(app, db, email="victim@example.com")
+    token = await _invite(owner, await _org_id(owner), "victim@example.com")
+    for _ in range(10):
+        resp = await _accept(client, token, "wrong-password")
+        assert resp.status_code == 401
+        assert resp.json() == {"detail": "invalid credentials"}
+    assert (await _accept(client, token, "wrong-password")).status_code == 429
+    assert (await _accept(client, token)).status_code == 429
+
+
+async def test_accept_invite_and_login_share_the_throttle(app, db, client):
+    owner, _ = await project_client(app, db)
+    await project_client(app, db, email="victim@example.com")
+    token = await _invite(owner, await _org_id(owner), "victim@example.com")
+    bad = {"email": "victim@example.com", "password": "wrong-password"}
+    for _ in range(5):
+        assert (await client.post("/api/v1/auth/login", json=bad)).status_code == 401
+    for _ in range(5):
+        assert (await _accept(client, token, "wrong-password")).status_code == 401
+    assert (await _accept(client, token, "wrong-password")).status_code == 429
+    assert (await client.post("/api/v1/auth/login", json=bad)).status_code == 429
+
+
+async def test_removed_member_cannot_rejoin_with_pending_invite(app, db, client):
+    owner, _ = await project_client(app, db)
+    org = await _org_id(owner)
+    first = await _invite(owner, org, "m@example.com")
+    second = await _invite(owner, org, "m@example.com")
+    assert (await _accept(client, first)).status_code == 200
+    member_id = (await client.get("/api/v1/auth/me")).json()["user"]["id"]
+    assert (await owner.delete(f"/api/v1/orgs/{org}/members/{member_id}")).status_code == 204
+    resp = await _accept(client, second)
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "invite not found"}
+
+
+async def test_removing_an_owner_revokes_all_pending_invites(app, db, client):
+    from box_elephant.tenancy.models import Org
+
+    a, project = await project_client(app, db)
+    org = await db.get(Org, project.org_id)
+    b, _ = await project_client(app, db, role="owner", org=org)
+    token = await _invite(b, str(org.id), "fresh@example.com")
+    b_id = (await b.get("/api/v1/auth/me")).json()["user"]["id"]
+    assert (await a.delete(f"/api/v1/orgs/{org.id}/members/{b_id}")).status_code == 204
+    assert (await _accept(client, token)).status_code == 404
+
+
+async def test_accept_invite_when_already_member_is_idempotent(app, db, client):
+    from sqlalchemy import func, select
+
+    from box_elephant.tenancy.models import Membership
+
+    owner, _ = await project_client(app, db)
+    org = await _org_id(owner)
+    first = await _invite(owner, org, "twice@example.com")
+    second = await _invite(owner, org, "twice@example.com")
+    assert (await _accept(client, first)).status_code == 200
+    assert (await _accept(client, second)).status_code == 200
+    count = (
+        await db.execute(
+            select(func.count()).select_from(Membership).where(Membership.org_id == org)
+        )
+    ).scalar_one()
+    assert count == 2  # owner + the invitee, no duplicate
+
+
+async def test_remove_unknown_or_foreign_member_is_404(app, db):
+    import uuid
+
+    a, _ = await project_client(app, db)
+    b, _ = await project_client(app, db)
+    org_a = await _org_id(a)
+    b_id = (await b.get("/api/v1/auth/me")).json()["user"]["id"]
+    assert (await a.delete(f"/api/v1/orgs/{org_a}/members/{uuid.uuid4()}")).status_code == 404
+    assert (await a.delete(f"/api/v1/orgs/{org_a}/members/{b_id}")).status_code == 404
+
+
+async def test_remove_one_of_two_owners_is_204(app, db):
+    from box_elephant.tenancy.models import Org
+
+    a, project = await project_client(app, db)
+    org = await db.get(Org, project.org_id)
+    b, _ = await project_client(app, db, role="owner", org=org)
+    b_id = (await b.get("/api/v1/auth/me")).json()["user"]["id"]
+    assert (await a.delete(f"/api/v1/orgs/{org.id}/members/{b_id}")).status_code == 204
+
+
+async def test_signup_disabled_body(client):
+    resp = await client.post(
+        "/api/v1/auth/signup",
+        json={"email": "a@example.com", "password": "password123", "org_name": "Acme"},
+    )
+    assert resp.status_code == 403
+    assert resp.json() == {"detail": "signup is disabled"}
+
+
+async def test_invite_url_and_expiry(app, db):
+    from datetime import UTC, datetime, timedelta
+
+    from box_elephant.settings import get_settings
+
+    owner, _ = await project_client(app, db)
+    resp = await owner.post(
+        f"/api/v1/orgs/{await _org_id(owner)}/invites",
+        json={"email": "z@example.com", "role": "member"},
+    )
+    body = resp.json()
+    assert body["invite_url"].startswith(get_settings().base_url + "/accept-invite?token=")
+    expires = datetime.fromisoformat(body["expires_at"])
+    assert abs(expires - (datetime.now(UTC) + timedelta(days=7))) < timedelta(minutes=1)

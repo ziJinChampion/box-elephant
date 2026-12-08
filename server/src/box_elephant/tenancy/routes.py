@@ -54,6 +54,33 @@ def _set_cookie(response: Response, token: str) -> None:
     )
 
 
+def _throttle_key(email: str, request: Request) -> str:
+    ip = request.client.host if request.client else "unknown"
+    return f"login_fail:{email}:{ip}"
+
+
+async def _reserve_attempt(key: str) -> None:
+    """Count one password attempt; 429 once over the limit. Fails open if Redis is down."""
+    try:
+        # Reserve the attempt atomically before verifying; TTL is set with the first attempt.
+        async with get_redis().pipeline(transaction=True) as pipe:
+            pipe.set(key, 0, ex=LOGIN_FAIL_WINDOW_SECONDS, nx=True)
+            pipe.incr(key)
+            attempts = int((await pipe.execute())[1])
+    except Exception:
+        log.warning("login throttle unavailable (redis failed)", exc_info=True)
+        return
+    if attempts > MAX_LOGIN_FAILURES:
+        raise HTTPException(status_code=429, detail="too many attempts")
+
+
+async def _clear_attempts(key: str) -> None:
+    try:
+        await get_redis().delete(key)
+    except Exception:
+        log.warning("login throttle unavailable (redis failed)", exc_info=True)
+
+
 @router.get("/setup")
 async def setup_status(db: SessionDep) -> dict[str, bool]:
     has_users = (await db.execute(select(exists().select_from(User)))).scalar_one()
@@ -75,28 +102,13 @@ async def setup(body: Credentials, db: SessionDep, response: Response) -> dict[s
 async def login(
     body: Credentials, request: Request, db: SessionDep, response: Response
 ) -> dict[str, str]:
-    ip = request.client.host if request.client else "unknown"
-    key = f"login_fail:{body.email}:{ip}"
-    redis = get_redis()
-    try:
-        # Reserve the attempt atomically before verifying; TTL is set with the first attempt.
-        async with redis.pipeline(transaction=True) as pipe:
-            pipe.set(key, 0, ex=LOGIN_FAIL_WINDOW_SECONDS, nx=True)
-            pipe.incr(key)
-            attempts = int((await pipe.execute())[1])
-    except Exception:
-        log.warning("login throttle unavailable (redis failed)", exc_info=True)
-        attempts = 0
-    if attempts > MAX_LOGIN_FAILURES:
-        raise HTTPException(status_code=429, detail="too many attempts")
+    key = _throttle_key(body.email, request)
+    await _reserve_attempt(key)
 
     user = await service.authenticate(db, body.email, body.password)
     if user is None:
         raise HTTPException(status_code=401, detail="invalid credentials")
-    try:
-        await redis.delete(key)
-    except Exception:
-        log.warning("login throttle unavailable (redis failed)", exc_info=True)
+    await _clear_attempts(key)
 
     token = await service.create_session(db, user, get_settings().session_ttl_hours)
     _set_cookie(response, token)
@@ -242,15 +254,26 @@ async def create_invite(body: InviteCreate, db: SessionDep, access: OrgOwner) ->
 
 
 @router.post("/auth/accept-invite")
-async def accept_invite(body: AcceptInvite, db: SessionDep, response: Response) -> dict[str, str]:
+async def accept_invite(
+    body: AcceptInvite, request: Request, db: SessionDep, response: Response
+) -> dict[str, str]:
+    key = ""
+
+    async def throttle(email: str) -> None:
+        nonlocal key
+        key = _throttle_key(email, request)
+        await _reserve_attempt(key)
+
     try:
-        user, org_id = await service.accept_invite(db, body.token, body.password)
+        user, org_id = await service.accept_invite(db, body.token, body.password, throttle)
     except service.NotFound:
         raise HTTPException(status_code=404, detail="invite not found") from None
     except service.BadCredentials:
         raise HTTPException(status_code=401, detail="invalid credentials") from None
     except service.Conflict:
         raise HTTPException(status_code=409, detail="account already exists") from None
+    if key:
+        await _clear_attempts(key)
     token = await service.create_session(db, user, get_settings().session_ttl_hours)
     _set_cookie(response, token)
     return {"user_id": str(user.id), "org_id": str(org_id)}

@@ -1,5 +1,6 @@
 import secrets
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, exists, func, select, text
@@ -164,6 +165,7 @@ async def remove_member(db: AsyncSession, org_id: uuid.UUID, user_id: uuid.UUID)
             await db.execute(
                 select(Membership.user_id)
                 .where(Membership.org_id == org_id, Membership.role == "owner")
+                .order_by(Membership.id)
                 .with_for_update()
             )
         ).scalars()
@@ -180,6 +182,14 @@ async def remove_member(db: AsyncSession, org_id: uuid.UUID, user_id: uuid.UUID)
     if target.role == "owner" and len(owners) <= 1:
         raise LastOwner
     await db.delete(target)
+    pending = delete(Invite).where(Invite.org_id == org_id, Invite.accepted_at.is_(None))
+    if target.role == "owner":
+        # ponytail: deliberately blunt, invites do not record who created them; upgrade path is
+        # a created_by column plus list/revoke endpoints.
+        await db.execute(pending)
+    else:
+        email = (await db.execute(select(User.email).where(User.id == user_id))).scalar_one()
+        await db.execute(pending.where(Invite.email == email))
     await db.execute(delete(Session).where(Session.user_id == user_id))
 
 
@@ -206,7 +216,12 @@ async def create_invite(
     return plain, expires_at
 
 
-async def accept_invite(db: AsyncSession, token: str, password: str) -> tuple[User, uuid.UUID]:
+async def accept_invite(
+    db: AsyncSession,
+    token: str,
+    password: str,
+    throttle: Callable[[str], Awaitable[None]],
+) -> tuple[User, uuid.UUID]:
     invite = (
         await db.execute(
             select(Invite)
@@ -228,8 +243,10 @@ async def accept_invite(db: AsyncSession, token: str, password: str) -> tuple[Us
             await db.flush()
         except IntegrityError:
             raise Conflict from None
-    elif not verify_password(password, user.password_hash):
-        raise BadCredentials
+    else:
+        await throttle(invite.email)  # only the existing-account path checks a password
+        if not verify_password(password, user.password_hash):
+            raise BadCredentials
     already = (
         await db.execute(
             select(
