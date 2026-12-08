@@ -126,16 +126,35 @@ async def test_scoped_selects_only_own_project(app, db):
     assert rows[0].project_id == project_a.id
 
 
-async def test_api_key_touch_survives_request_failure_without_committing_request_session(app, db):
+async def test_api_key_touch_survives_request_failure_without_committing_request_session(
+    app, db, monkeypatch
+):
     from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession
 
     from box_elephant.tenancy.models import ApiKey
     from tests.factories import api_key_client
 
     owner, _ = await project_client(app, db)
     key_client = await api_key_client(app, owner)
+    commits, connections = [], []
+    real_commit, real_connection = AsyncSession.commit, AsyncSession.connection
+
+    async def spy_commit(self, *a, **k):
+        commits.append(1)
+        return await real_commit(self, *a, **k)
+
+    async def spy_connection(self, *a, **k):
+        connections.append(1)
+        return await real_connection(self, *a, **k)
+
+    monkeypatch.setattr(AsyncSession, "commit", spy_commit)
+    monkeypatch.setattr(AsyncSession, "connection", spy_connection)
     # API keys cannot manage API keys -> 403 after the scope dependency has run.
     assert (await key_client.get(URL)).status_code == 403
+    monkeypatch.undo()
+    assert commits == [], "request session must not be committed on the API-key path"
+    assert connections == [], "API-key path must not acquire a request-session connection"
     db.expire_all()
     last_used = (await db.execute(select(ApiKey.last_used_at))).scalar_one()
     assert last_used is not None

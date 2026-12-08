@@ -55,24 +55,24 @@ async def current_user(request: Request, db: SessionDep) -> User:
     raise HTTPException(status_code=401, detail="not authenticated")
 
 
-async def _api_key_scope(authorization: str, db: SessionDep) -> Scope:
+async def _api_key_scope(authorization: str) -> Scope:
     scheme, _, token = authorization.partition(" ")
-    row = None
-    if scheme == "Bearer" and token.startswith(API_KEY_PREFIX):
+    if scheme != "Bearer" or not token.startswith(API_KEY_PREFIX):
+        raise HTTPException(status_code=401, detail="invalid API key")
+    # One short-lived connection for lookup and touch; the request session is not used, so a
+    # request never holds two pool connections. The touch commits here, so it survives a
+    # failing request and its row lock is released at once.
+    async with get_engine().begin() as conn:
         row = (
-            await db.execute(
+            await conn.execute(
                 select(ApiKey.id, ApiKey.project_id, Project.org_id)
                 .join(Project, Project.id == ApiKey.project_id)
                 .where(ApiKey.key_hash == hash_token(token))
             )
         ).one_or_none()
-    if row is None:
-        raise HTTPException(status_code=401, detail="invalid API key")
-    key_id, project_id, org_id = row
-    # Separate connection: the touch survives a failing request and its row lock is released
-    # at once, so concurrent requests with the same key do not serialise; the request session
-    # is never committed here.
-    async with get_engine().begin() as conn:
+        if row is None:
+            raise HTTPException(status_code=401, detail="invalid API key")
+        key_id, project_id, org_id = row
         await conn.execute(
             update(ApiKey)
             .where(
@@ -90,7 +90,7 @@ async def _api_key_scope(authorization: str, db: SessionDep) -> Scope:
 async def project_scope(request: Request, db: SessionDep) -> Scope:
     authorization = request.headers.get("Authorization")
     if authorization is not None:
-        return await _api_key_scope(authorization, db)
+        return await _api_key_scope(authorization)
 
     user = await current_user(request, db)
     raw = request.headers.get(PROJECT_HEADER)
