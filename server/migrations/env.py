@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from box_elephant.db import Base
 from box_elephant.gateway import models as gateway_models  # noqa: F401
+from box_elephant.mcp_servers import models as mcp_server_models  # noqa: F401
 from box_elephant.settings import get_settings
 from box_elephant.tenancy import models as tenancy_models  # noqa: F401  registers tables
 

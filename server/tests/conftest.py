@@ -20,6 +20,8 @@ from box_elephant.redis import get_redis
 from box_elephant.settings import get_settings
 from tests.factories import OPEN_CLIENTS
 
+pytest_plugins = ["tests.mcp_fixture"]
+
 
 def pytest_configure(config: pytest.Config) -> None:
     # Isolation cases register themselves on import; load every tests/**/isolation_*.py.

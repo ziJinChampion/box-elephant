@@ -14,6 +14,8 @@ dependencies = [
     "langchain>=1.5.2",
     "langchain-anthropic>=1.9.0",
     "langchain-openai>=1.8.8",
+    # mcp 2.x moved to httpx2; the outbound guard (guarded_client) is httpx-only.
+    "mcp<2",
     "pydantic-settings>=2.16.4",
     "redis>=8.2.0",
     "sqlalchemy[asyncio]>=2.1.10",

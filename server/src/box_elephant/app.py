@@ -5,6 +5,7 @@ from sqlalchemy import text
 from box_elephant.db import get_engine
 from box_elephant.errors import install_error_handlers
 from box_elephant.gateway.routes import router as gateway_router
+from box_elephant.mcp_servers.routes import router as mcp_servers_router
 from box_elephant.redis import get_redis
 from box_elephant.tenancy.routes import router as tenancy_router
 
@@ -32,4 +33,5 @@ def create_app() -> FastAPI:
     install_error_handlers(app)
     app.include_router(tenancy_router)
     app.include_router(gateway_router)
+    app.include_router(mcp_servers_router)
     return app
