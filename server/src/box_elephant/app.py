@@ -4,6 +4,7 @@ from sqlalchemy import text
 
 from box_elephant.db import get_engine
 from box_elephant.redis import get_redis
+from box_elephant.tenancy.routes import router as tenancy_router
 
 
 def create_app() -> FastAPI:
@@ -26,4 +27,5 @@ def create_app() -> FastAPI:
             {"status": "ok" if ok else "degraded", **result}, status_code=200 if ok else 503
         )
 
+    app.include_router(tenancy_router)
     return app
