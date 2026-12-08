@@ -4,7 +4,9 @@ import socket
 import pytest
 from sqlalchemy import func, select, text, update
 
+from box_elephant.db import get_engine
 from box_elephant.mcp_servers import service
+from box_elephant.mcp_servers.client import ToolInfo
 from box_elephant.mcp_servers.models import McpServer
 from box_elephant.settings import get_settings
 from tests.factories import project_client
@@ -345,3 +347,104 @@ async def test_undecryptable_headers(app, db, mcp_server):
     resp = await c.post(f"{URL}/{body['id']}/refresh")
     assert resp.status_code == 422
     assert resp.json() == {"detail": "secret cannot be decrypted"}
+
+
+async def _row_dump(db, server_id) -> str:
+    stmt = text("SELECT row_to_json(m)::text FROM mcp_servers m WHERE id = :id")
+    return str((await db.execute(stmt, {"id": server_id})).scalar_one())
+
+
+async def test_forward_context_value_with_newline_is_422(app, db, mcp_server):
+    c, _ = await project_client(app, db)
+    rules = [{"header": "Authorization", "context_key": "user_token"}]
+    body = await _create(
+        c, mcp_server, auth_type="forward", forward_rules=rules, context={"user_token": "ok"}
+    )
+    resp = await c.post(f"{URL}/{body['id']}/refresh", json={"context": {"user_token": "s3cret\n"}})
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": "invalid context value: user_token"}
+    assert "s3cret" not in (await c.get(URL)).text
+    assert "s3cret" not in await _row_dump(db, body["id"])
+    create = {"name": "other", "url": mcp_server.url, "auth_type": "forward"}
+    resp = await c.post(
+        URL, json={**create, "forward_rules": rules, "context": {"user_token": "s3cret\n"}}
+    )
+    assert resp.status_code == 422 and "s3cret" not in resp.text
+    assert await _count(db) == 1
+
+
+async def test_static_header_value_with_nul_is_422(app, db):
+    c, _ = await project_client(app, db)
+    body = {
+        "name": "srv",
+        "url": "http://127.0.0.1:9/",
+        "auth_type": "static_headers",
+        "headers": {"X-Key": "s3cret\x00"},
+    }
+    resp = await c.post(URL, json=body)
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": "header value not allowed: X-Key"}
+    assert await _count(db) == 0
+
+
+async def test_no_db_connection_is_held_during_fetch(app, db, mcp_server, monkeypatch):
+    c, _ = await project_client(app, db)
+    pool = get_engine().pool
+    seen: list[int] = []
+
+    async def fake_fetch(url, headers):
+        seen.append(pool.checkedout())
+        return [ToolInfo("echo", "", {})]
+
+    monkeypatch.setattr(service, "fetch_tools", fake_fetch)
+    body = await _create(c, mcp_server)
+    sid = body["id"]
+    assert (await c.patch(f"{URL}/{sid}", json={"url": mcp_server.url + "/v2"})).status_code == 200
+    resp = await c.post(f"{URL}/{sid}/refresh")
+    assert resp.status_code == 200 and resp.json()["status"] == "ok"
+    assert resp.json()["url"] == mcp_server.url + "/v2"
+    assert seen == [0, 0, 0]
+
+
+async def test_patch_to_new_origin_requires_reentering_headers(app, db, mcp_server):
+    c, _ = await project_client(app, db)
+    body = await _create(c, mcp_server, auth_type="static_headers", headers={"X-Api-Key": "k"})
+    sid = body["id"]
+    other = f"http://127.0.0.1:{_free_port()}/mcp"
+    resp = await c.patch(f"{URL}/{sid}", json={"url": other})
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": "headers must be re-entered when changing the server origin"}
+    assert (await _row(db, sid)).url == mcp_server.url
+    # Same origin, different path: stored headers stay and are sent.
+    resp = await c.patch(f"{URL}/{sid}", json={"url": mcp_server.url + "/"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["header_names"] == ["X-Api-Key"]
+    # New origin with the headers re-entered is fine.
+    resp = await c.patch(f"{URL}/{sid}", json={"url": other, "headers": {"X-Api-Key": "k2"}})
+    assert resp.status_code == 200 and resp.json()["url"] == other
+
+
+async def test_refresh_of_archived_server_mid_fetch_is_404(app, db, mcp_server, monkeypatch):
+    c, _ = await project_client(app, db)
+    sid = (await _create(c, mcp_server))["id"]
+
+    async def archive_meanwhile(url, headers):
+        await db.execute(
+            update(McpServer).where(McpServer.id == sid).values(archived_at=func.now())
+        )
+        await db.commit()
+        return []
+
+    monkeypatch.setattr(service, "fetch_tools", archive_meanwhile)
+    assert (await c.post(f"{URL}/{sid}/refresh")).status_code == 404
+
+
+async def test_header_name_with_trailing_newline_is_422(app, db):
+    c, _ = await project_client(app, db)
+    body = {
+        "name": "srv",
+        "url": "http://127.0.0.1:9/",
+        "auth_type": "static_headers",
+        "headers": {"X-Key\n": "v"},
+    }
+    assert (await c.post(URL, json=body)).status_code == 422

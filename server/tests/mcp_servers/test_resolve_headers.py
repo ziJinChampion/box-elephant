@@ -4,9 +4,11 @@ import pytest
 
 from box_elephant.crypto import encrypt_secret
 from box_elephant.errors import Invalid
+from box_elephant.mcp_servers import client
 from box_elephant.mcp_servers.client import ToolInfo
 from box_elephant.mcp_servers.models import McpServer
 from box_elephant.mcp_servers.service import catalog_hash, resolve_headers
+from box_elephant.outbound import BlockedDestination
 
 
 def test_none_is_empty(unit_env):
@@ -55,3 +57,22 @@ def test_catalog_hash_ignores_order():
     assert catalog_hash([a, b]) == catalog_hash([b, a])
     assert catalog_hash([a]) != catalog_hash([a, b])
     assert len(catalog_hash([])) == 64
+
+
+def test_forward_context_value_must_be_a_field_value(unit_env):
+    server = _forward({"header": "Authorization", "context_key": "token", "required": True})
+    for bad in ["Bearer x\n", "a\rb", "\x00", "café"]:
+        with pytest.raises(Invalid, match="^invalid context value: token$"):
+            resolve_headers(server, {"token": bad})
+    assert resolve_headers(server, {"token": "Bearer a\tb"}) == {"Authorization": "Bearer a\tb"}
+
+
+async def test_fetch_tools_prefers_blocked_destination_leaf(monkeypatch):
+    async def fail(url, headers):
+        raise ExceptionGroup(
+            "g", [ConnectionError("x"), ExceptionGroup("h", [BlockedDestination()])]
+        )
+
+    monkeypatch.setattr(client, "_fetch", fail)
+    with pytest.raises(BlockedDestination):
+        await client.fetch_tools("http://h/", {})

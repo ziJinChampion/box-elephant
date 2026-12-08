@@ -1,5 +1,6 @@
 import asyncio
 import socket
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -9,6 +10,7 @@ from box_elephant.errors import Invalid
 from box_elephant.outbound import (
     BlockedDestination,
     GuardedTransport,
+    ResponseTooLarge,
     guarded_client,
     is_public_ip,
     validate_outbound_url,
@@ -184,7 +186,9 @@ async def test_guard_rejects_non_http_scheme(unit_env: pytest.MonkeyPatch) -> No
 
 async def test_redirects_are_not_followed(unit_env: pytest.MonkeyPatch) -> None:
     rec = Recorder(httpx.Response(302, headers={"location": "http://127.0.0.1/"}))
-    unit_env.setattr(outbound, "GuardedTransport", lambda: GuardedTransport(lambda: rec.transport))
+    unit_env.setattr(
+        outbound, "GuardedTransport", lambda **kw: GuardedTransport(lambda: rec.transport, **kw)
+    )
     async with guarded_client() as c:
         resp = await c.get("http://example.com/")
     assert resp.status_code == 302
@@ -266,3 +270,32 @@ async def test_guard_on_uses_idna_host_for_sni(guard: pytest.MonkeyPatch) -> Non
     async with client(rec) as c:
         await c.get("https://müller.example/")
     assert rec.requests[0].extensions["sni_hostname"] == "xn--mller-kva.example"
+
+
+async def _chunks(n: int, size: int) -> AsyncIterator[bytes]:
+    for _ in range(n):
+        yield b"x" * size
+
+
+async def test_response_byte_cap_stops_streaming_body(unit_env: pytest.MonkeyPatch) -> None:
+    pulled: list[int] = []
+
+    async def body() -> AsyncIterator[bytes]:
+        async for chunk in _chunks(100, 1000):
+            pulled.append(len(chunk))
+            yield chunk
+
+    mock = httpx.MockTransport(lambda r: httpx.Response(200, content=body()))
+    unit_env.setattr(
+        outbound, "GuardedTransport", lambda **kw: GuardedTransport(lambda: mock, **kw)
+    )
+    async with guarded_client(max_response_bytes=2500) as c:
+        with pytest.raises(ResponseTooLarge):
+            await c.get("http://127.0.0.1:9/")
+    assert len(pulled) == 3  # stopped at the first chunk over the cap, not the whole body
+
+
+async def test_response_byte_cap_allows_body_within_limit(unit_env: pytest.MonkeyPatch) -> None:
+    mock = httpx.MockTransport(lambda r: httpx.Response(200, content=_chunks(2, 1000)))
+    async with httpx.AsyncClient(transport=GuardedTransport(lambda: mock, 2000)) as c:
+        assert len((await c.get("http://127.0.0.1:9/")).content) == 2000

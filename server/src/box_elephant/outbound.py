@@ -3,7 +3,7 @@
 import asyncio
 import ipaddress
 import socket
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -22,12 +22,36 @@ _ALWAYS_PRIVATE = (ipaddress.IPv6Network("64:ff9b:1::/48"), ipaddress.IPv6Networ
 # trust_env, verify, ... could bypass the guard or TLS checks).
 _ALLOWED_CLIENT_KWARGS = frozenset(
     {"headers", "timeout", "base_url", "auth", "params", "cookies", "event_hooks"}
-)
+)  # plus max_response_bytes, which guarded_client consumes itself
 
 
 class BlockedDestination(Exception):
     def __init__(self) -> None:
         super().__init__("destination not allowed")
+
+
+class ResponseTooLarge(Exception):
+    def __init__(self) -> None:
+        super().__init__("response too large")
+
+
+class _CappedStream(httpx.AsyncByteStream):
+    # ponytail: counts bytes as received from the wire; a compressed body can still decode
+    # larger. Cap decoded bytes too if a caller needs that.
+    def __init__(self, inner: httpx.AsyncByteStream, limit: int) -> None:
+        self._inner = inner
+        self._limit = limit
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        seen = 0
+        async for chunk in self._inner:
+            seen += len(chunk)
+            if seen > self._limit:
+                raise ResponseTooLarge
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
 def _is_public_v4(addr: ipaddress.IPv4Address) -> bool:
@@ -94,12 +118,22 @@ class GuardedTransport(httpx.AsyncBaseTransport):
     """
 
     def __init__(
-        self, inner_factory: Callable[[], httpx.AsyncBaseTransport] = httpx.AsyncHTTPTransport
+        self,
+        inner_factory: Callable[[], httpx.AsyncBaseTransport] = httpx.AsyncHTTPTransport,
+        max_response_bytes: int | None = None,
     ) -> None:
         self._inner_factory = inner_factory
         self._inners: dict[tuple[str, str, int], httpx.AsyncBaseTransport] = {}
+        self._max_response_bytes = max_response_bytes
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        response = await self._handle(request)
+        if self._max_response_bytes is not None:
+            assert isinstance(response.stream, httpx.AsyncByteStream)
+            response.stream = _CappedStream(response.stream, self._max_response_bytes)
+        return response
+
+    async def _handle(self, request: httpx.Request) -> httpx.Response:
         url = request.url
         if url.scheme not in ("http", "https"):
             raise BlockedDestination
@@ -134,9 +168,11 @@ class GuardedTransport(httpx.AsyncBaseTransport):
             await inner.aclose()
 
 
-def guarded_client(**kwargs: Any) -> httpx.AsyncClient:
+def guarded_client(*, max_response_bytes: int | None = None, **kwargs: Any) -> httpx.AsyncClient:
+    """`max_response_bytes` caps each response body (ResponseTooLarge once exceeded)."""
     rejected = set(kwargs) - _ALLOWED_CLIENT_KWARGS
     if rejected:
         raise TypeError(f"guarded_client does not accept: {', '.join(sorted(rejected))}")
     kwargs.setdefault("timeout", 30.0)
-    return httpx.AsyncClient(transport=GuardedTransport(), follow_redirects=False, **kwargs)
+    transport = GuardedTransport(max_response_bytes=max_response_bytes)
+    return httpx.AsyncClient(transport=transport, follow_redirects=False, **kwargs)
