@@ -49,3 +49,23 @@ async def test_name_validation(app, db):
     c, _ = await project_client(app, db)
     assert (await c.post(URL, json={"name": ""})).status_code == 422
     assert (await c.post(URL, json={"name": "x" * 101})).status_code == 422
+
+
+async def test_create_api_key_requires_live_membership(app, db):
+    import pytest
+    from sqlalchemy import delete, func, select
+
+    from box_elephant.tenancy import service
+    from box_elephant.tenancy.models import ApiKey, Membership
+
+    _, project = await project_client(app, db)
+    user_id = (
+        await db.execute(select(Membership.user_id).where(Membership.org_id == project.org_id))
+    ).scalar_one()
+    # A request that passed project_scope before the member was removed holds a stale Scope.
+    await db.execute(delete(Membership).where(Membership.user_id == user_id))
+    await db.commit()
+    with pytest.raises(service.NotFound):
+        await service.create_api_key(db, project.org_id, project.id, "stale", user_id)
+    await db.rollback()
+    assert (await db.execute(select(func.count()).select_from(ApiKey))).scalar_one() == 0

@@ -189,7 +189,12 @@ async def list_api_keys(db: SessionDep, scope: KeyManager) -> list[ApiKeyOut]:
 async def create_api_key(body: ApiKeyCreate, db: SessionDep, scope: KeyManager) -> ApiKeyCreated:
     user_id = scope.principal.user_id
     assert user_id is not None  # _key_manager rejects API-key principals
-    key, plain = await service.create_api_key(db, scope.project_id, body.name, user_id)
+    try:
+        key, plain = await service.create_api_key(
+            db, scope.org_id, scope.project_id, body.name, user_id
+        )
+    except service.NotFound:
+        raise HTTPException(status_code=404, detail="project not found") from None
     return ApiKeyCreated(id=key.id, name=key.name, prefix=key.prefix, key=plain)
 
 

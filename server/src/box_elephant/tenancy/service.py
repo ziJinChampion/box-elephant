@@ -90,8 +90,17 @@ async def list_api_keys(db: AsyncSession, project_id: uuid.UUID) -> list[ApiKey]
 
 
 async def create_api_key(
-    db: AsyncSession, project_id: uuid.UUID, name: str, created_by: uuid.UUID
+    db: AsyncSession, org_id: uuid.UUID, project_id: uuid.UUID, name: str, created_by: uuid.UUID
 ) -> tuple[ApiKey, str]:
+    # Lock the creator's membership: remove_member deletes this row, so a concurrent removal
+    # either waits for this key (and then deletes it) or wins and this finds no row.
+    member = await db.execute(
+        select(Membership.id)
+        .where(Membership.org_id == org_id, Membership.user_id == created_by)
+        .with_for_update(read=True)
+    )
+    if member.scalar_one_or_none() is None:
+        raise NotFound
     plain, key_hash = new_token(API_KEY_PREFIX)
     key = ApiKey(
         project_id=project_id,
