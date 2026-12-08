@@ -17,6 +17,8 @@ dependencies = [
     # mcp 2.x moved to httpx2; the outbound guard (guarded_client) is httpx-only.
     "mcp<2",
     "pydantic-settings>=2.16.4",
+    "python-multipart>=0.0.34",
+    "pyyaml>=6.0.4",
     "redis>=8.2.0",
     "sqlalchemy[asyncio]>=2.1.10",
     "uvicorn[standard]>=0.56.0",
@@ -36,6 +38,7 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.6",
     "testcontainers[postgres,redis]>=4.15.0",
+    "types-pyyaml>=6.0.12.20261206",
 ]
 
 [tool.pytest.ini_options]

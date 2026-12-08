@@ -8,6 +8,7 @@ from box_elephant.db import Base
 from box_elephant.gateway import models as gateway_models  # noqa: F401
 from box_elephant.mcp_servers import models as mcp_server_models  # noqa: F401
 from box_elephant.settings import get_settings
+from box_elephant.skills import models as skill_models  # noqa: F401
 from box_elephant.tenancy import models as tenancy_models  # noqa: F401  registers tables
 
 target_metadata = Base.metadata

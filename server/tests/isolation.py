@@ -16,7 +16,7 @@ class IsolationCase:
 ISOLATION_CASES: list[IsolationCase] = []
 
 # 只能通过父资源路由访问的子表：{子表: 父表}。
-CHILD_TABLES: dict[str, str] = {}
+CHILD_TABLES: dict[str, str] = {"skill_versions": "skills", "skill_files": "skills"}
 
 
 def register(case: IsolationCase) -> None:
