@@ -71,3 +71,41 @@ def test_scoped_rejects_unscoped_model():
     scope = Scope(uuid.uuid4(), uuid.uuid4(), "owner", Principal(uuid.uuid4(), None))
     with pytest.raises(TypeError):
         scoped(User, scope)
+
+
+async def test_api_key_scope_is_confined_to_its_own_project(app, db):
+    from typing import Annotated
+
+    from fastapi import Depends
+
+    from box_elephant.tenancy.scope import Scope, project_scope
+    from tests.factories import api_key_client
+
+    @app.get("/api/v1/_test/scope")
+    async def echo_scope(scope: Annotated[Scope, Depends(project_scope)]) -> dict[str, object]:
+        return {
+            "project_id": str(scope.project_id),
+            "org_id": str(scope.org_id),
+            "role": scope.role,
+            "via_api_key": scope.principal.api_key_id is not None,
+            "via_user": scope.principal.user_id is not None,
+        }
+
+    owner_a, project_a = await project_client(app, db)
+    _, project_b = await project_client(app, db)
+    key_client = await api_key_client(app, owner_a)
+    resp = await key_client.get(
+        "/api/v1/_test/scope",
+        headers={
+            "X-Project-Id": str(project_b.id),
+            "Cookie": f"be_session={owner_a.cookies['be_session']}",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "project_id": str(project_a.id),
+        "org_id": str(project_a.org_id),
+        "role": "member",
+        "via_api_key": True,
+        "via_user": False,
+    }
