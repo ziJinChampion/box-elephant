@@ -110,3 +110,12 @@ async def test_api_key_can_manage_registry(app, db):
     owner, _ = await project_client(app, db)
     key_client = await api_key_client(app, owner)
     assert (await key_client.post(URL, json=OPENAI)).status_code == 201
+
+
+async def test_base_url_max_length(app, db):
+    c, _ = await project_client(app, db)
+    url = "https://h.example.com/" + "a" * (2049 - len("https://h.example.com/"))
+    assert len(url) == 2049
+    body = {"name": "p", "type": "openai_compatible", "base_url": url}
+    assert (await c.post(URL, json=body)).status_code == 422
+    assert (await c.post(URL, json={**body, "base_url": url[:-1]})).status_code == 201

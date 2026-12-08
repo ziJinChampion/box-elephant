@@ -181,10 +181,12 @@ async def update_model(
     db: AsyncSession, scope: Scope, model_id: uuid.UUID, body: ModelUpdate
 ) -> Model:
     model = await get_model(db, scope, model_id)
-    if body.name is not None:
-        model.name = body.name
+    # Query before mutating: a dirty name would autoflush inside the SELECT, outside
+    # _flush_unique, turning a name conflict into a 500.
     if body.fallbacks is not None:
         model.fallbacks = await _check_fallbacks(db, scope, body.fallbacks, model.id)
+    if body.name is not None:
+        model.name = body.name
     await _flush_unique(db)
     return model
 
@@ -266,9 +268,21 @@ async def get_chat_model(
     return await _chat_model(db, scope, model_id, params, [])
 
 
+async def _close(chat: ChatModel) -> None:
+    # Closes the per-build HTTP clients (the guarded one for openai_compatible). langchain-openai
+    # never shares async clients between models, so this cannot close someone else's.
+    # ponytail: test_model only; M3 owns the general client lifecycle.
+    models = [chat.runnable, *chat.fallbacks] if isinstance(chat, RunnableWithFallbacks) else [chat]
+    for m in models:
+        client = getattr(m, "root_async_client", None)
+        if client is not None:
+            await client.close()
+
+
 async def test_model(db: AsyncSession, scope: Scope, model_id: uuid.UUID) -> TestResult:
     await get_model(db, scope, model_id)  # unknown model is a 404, not a failed test
     secrets: list[str] = []
+    chat: ChatModel | None = None
     try:
         async with asyncio.timeout(TEST_TIMEOUT):
             chat = await _chat_model(db, scope, model_id, None, secrets)
@@ -277,4 +291,7 @@ async def test_model(db: AsyncSession, scope: Scope, model_id: uuid.UUID) -> Tes
     except Exception as exc:
         error = redact(f"{type(exc).__name__}: {exc}", *secrets)[:ERROR_MAX]
         return TestResult(ok=False, latency_ms=None, error=error)
+    finally:
+        if chat is not None:
+            await _close(chat)
     return TestResult(ok=True, latency_ms=int((time.monotonic() - start) * 1000), error=None)

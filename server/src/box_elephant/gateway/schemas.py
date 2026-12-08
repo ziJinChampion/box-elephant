@@ -25,7 +25,7 @@ class SamplingParams(_Strict):
 class ProviderCreate(_Strict):
     name: ProviderName
     type: str
-    base_url: str | None = None
+    base_url: str | None = Field(default=None, max_length=2048)
     secret: Secret | None = None
 
 

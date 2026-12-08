@@ -227,3 +227,22 @@ def test_hosted_builders_apply_key_model_and_params(unit_env, type_):
     key = chat.openai_api_key if type_ == "openai" else chat.anthropic_api_key
     assert key.get_secret_value() == SECRET
     assert (chat.temperature, chat.top_p, chat.max_tokens) == (0.2, 0.5, 7)
+
+
+async def test_test_endpoint_closes_built_clients(app, db, monkeypatch):
+    c, _, _, ids = await _setup(app, db, ("b", []), ("a", ["b"]))
+    real = PROVIDER_BUILDERS["openai_compatible"]
+    built = []
+
+    def builder(config, model_id, params):
+        # Unreachable local port, no retries: fails fast without leaving the machine.
+        local = ProviderConfig(config.type, "http://127.0.0.1:9/v1", config.api_key)
+        chat = real(local, model_id, {**params, "max_retries": 0})
+        built.append(chat)
+        return chat
+
+    patch_provider(monkeypatch, "openai_compatible", builder)
+    resp = await c.post(f"/api/v1/models/{ids['a']}/test")
+    assert resp.json()["ok"] is False
+    assert len(built) == 2
+    assert all(chat.root_async_client._client.is_closed for chat in built)

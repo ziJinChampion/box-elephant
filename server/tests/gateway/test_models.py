@@ -142,3 +142,13 @@ async def test_immutable_fields(app, db):
     assert (await c.patch(f"{URL}/{mid}", json={"provider_id": pid})).status_code == 422
     resp = await c.patch(f"{URL}/{mid}", json={"name": "renamed"})
     assert resp.status_code == 200 and resp.json()["name"] == "renamed"
+
+
+async def test_patch_duplicate_name_with_fallbacks_is_409(app, db):
+    c, _ = await project_client(app, db)
+    pid = await _provider(c)
+    backup = await _model(c, pid, "backup")
+    await _model(c, pid, "taken")
+    mid = await _model(c, pid, "m")
+    resp = await c.patch(f"{URL}/{mid}", json={"name": "taken", "fallbacks": [backup]})
+    assert resp.status_code == 409 and resp.json() == {"detail": "name already exists"}
