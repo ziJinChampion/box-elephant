@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from box_elephant.tenancy.models import ApiKey, Invite, Membership, Org, Project, Session, User
+from box_elephant.tenancy.scope import Scope, scoped
 from box_elephant.tenancy.security import (
     API_KEY_PREFIX,
     INVITE_PREFIX,
@@ -79,14 +80,8 @@ async def authenticate(db: AsyncSession, email: str, password: str) -> User | No
     return user if await verify_password_async(password, user.password_hash) else None
 
 
-async def list_api_keys(db: AsyncSession, project_id: uuid.UUID) -> list[ApiKey]:
-    return list(
-        (
-            await db.execute(
-                select(ApiKey).where(ApiKey.project_id == project_id).order_by(ApiKey.created_at)
-            )
-        ).scalars()
-    )
+async def list_api_keys(db: AsyncSession, scope: Scope) -> list[ApiKey]:
+    return list((await db.execute(scoped(ApiKey, scope).order_by(ApiKey.created_at))).scalars())
 
 
 async def create_api_key(

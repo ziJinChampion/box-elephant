@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +14,13 @@ class Settings(BaseSettings):
     allow_signup: bool = False
     allow_private_network: bool = True
     session_ttl_hours: int = 168
+
+    @field_validator("secret_key")
+    @classmethod
+    def _secret_key_long_enough(cls, v: str) -> str:
+        if len(v) < 32:
+            raise ValueError("BE_SECRET_KEY must be at least 32 characters")
+        return v
 
 
 @lru_cache

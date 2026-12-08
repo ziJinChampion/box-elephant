@@ -1,6 +1,5 @@
 import pytest
 
-import tests.tenancy.test_api_keys_isolation  # noqa: F401  注册用例
 from box_elephant.tenancy.models import Project
 from tests.factories import _new_client, project_client
 from tests.isolation import ISOLATION_CASES

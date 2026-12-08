@@ -172,7 +172,7 @@ KeyManager = Annotated[Scope, Depends(_key_manager)]
 
 @router.get("/api-keys")
 async def list_api_keys(db: SessionDep, scope: KeyManager) -> list[ApiKeyOut]:
-    keys = await service.list_api_keys(db, scope.project_id)
+    keys = await service.list_api_keys(db, scope)
     return [
         ApiKeyOut(
             id=k.id,

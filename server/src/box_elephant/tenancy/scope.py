@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal, cast
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import Select, func, or_, select, update
 
-from box_elephant.db import ProjectScoped, SessionDep
+from box_elephant.db import ProjectScoped, SessionDep, get_engine
 from box_elephant.tenancy.models import ApiKey, Membership, Project, Session, User
 from box_elephant.tenancy.security import API_KEY_PREFIX, hash_token
 
@@ -69,20 +69,21 @@ async def _api_key_scope(authorization: str, db: SessionDep) -> Scope:
     if row is None:
         raise HTTPException(status_code=401, detail="invalid API key")
     key_id, project_id, org_id = row
-    await db.execute(
-        update(ApiKey)
-        .where(
-            ApiKey.id == key_id,
-            or_(
-                ApiKey.last_used_at.is_(None),
-                ApiKey.last_used_at < func.now() - func.make_interval(0, 0, 0, 0, 0, 1),
-            ),
+    # Separate connection: the touch survives a failing request and its row lock is released
+    # at once, so concurrent requests with the same key do not serialise; the request session
+    # is never committed here.
+    async with get_engine().begin() as conn:
+        await conn.execute(
+            update(ApiKey)
+            .where(
+                ApiKey.id == key_id,
+                or_(
+                    ApiKey.last_used_at.is_(None),
+                    ApiKey.last_used_at < func.now() - func.make_interval(0, 0, 0, 0, 0, 1),
+                ),
+            )
+            .values(last_used_at=func.now())
         )
-        .values(last_used_at=func.now())
-    )
-    # Commit now: keeps the touch even if the route later fails (e.g. 403), and releases the
-    # row lock so concurrent requests with the same key do not serialise for a whole request.
-    await db.commit()
     return Scope(project_id, org_id, "member", Principal(None, key_id))
 
 

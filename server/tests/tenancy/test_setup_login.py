@@ -165,3 +165,22 @@ async def test_setup_after_setup_does_not_hash(client, monkeypatch):
         "/api/v1/setup", json={"email": "b@example.com", "password": "password123"}
     )
     assert resp.status_code == 409
+
+
+async def test_login_fails_open_when_redis_is_down(app, client, monkeypatch):
+    import time
+
+    from redis.asyncio import Redis
+
+    from box_elephant.tenancy import routes
+
+    await client.post("/api/v1/setup", json=CREDS)
+    client.cookies.clear()
+    dead = Redis.from_url("redis://127.0.0.1:1/0", socket_timeout=1, socket_connect_timeout=1)
+    monkeypatch.setattr(routes, "get_redis", lambda: dead)
+    start = time.monotonic()
+    ok = await client.post("/api/v1/auth/login", json=CREDS)
+    bad = await client.post("/api/v1/auth/login", json={**CREDS, "password": "wrongpassword"})
+    assert (ok.status_code, bad.status_code) == (200, 401)
+    assert time.monotonic() - start < 5
+    await dead.aclose()

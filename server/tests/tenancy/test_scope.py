@@ -109,3 +109,33 @@ async def test_api_key_scope_is_confined_to_its_own_project(app, db):
         "via_api_key": True,
         "via_user": False,
     }
+
+
+async def test_scoped_selects_only_own_project(app, db):
+    from box_elephant.tenancy.models import ApiKey
+    from box_elephant.tenancy.scope import Principal, Scope, scoped
+    from tests.factories import api_key_client
+
+    owner_a, project_a = await project_client(app, db)
+    owner_b, project_b = await project_client(app, db)
+    await api_key_client(app, owner_a)
+    await api_key_client(app, owner_b)
+    scope_a = Scope(project_a.id, project_a.org_id, "owner", Principal(uuid.uuid4(), None))
+    rows = (await db.execute(scoped(ApiKey, scope_a))).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].project_id == project_a.id
+
+
+async def test_api_key_touch_survives_request_failure_without_committing_request_session(app, db):
+    from sqlalchemy import select
+
+    from box_elephant.tenancy.models import ApiKey
+    from tests.factories import api_key_client
+
+    owner, _ = await project_client(app, db)
+    key_client = await api_key_client(app, owner)
+    # API keys cannot manage API keys -> 403 after the scope dependency has run.
+    assert (await key_client.get(URL)).status_code == 403
+    db.expire_all()
+    last_used = (await db.execute(select(ApiKey.last_used_at))).scalar_one()
+    assert last_used is not None

@@ -1,7 +1,8 @@
 from fastapi.routing import APIRoute, iter_route_contexts
 
 from box_elephant.db import Base, ProjectScoped, get_session
-from box_elephant.tenancy.scope import AUTH_DEPENDENCIES
+from box_elephant.tenancy.scope import AUTH_DEPENDENCIES, project_scope
+from tests.isolation import CHILD_TABLES, ISOLATION_CASES
 
 # 不属于任何 project 的表。往这里加表需要在评审中说明理由。
 GLOBAL_TABLES = {
@@ -80,3 +81,33 @@ def test_no_route_uses_request_scoped_session(app):
                     f"{route.path}: {dep.name} 用了 Depends(get_session)；改用 SessionDep"
                 )
     assert seen, "no route reaches get_session; the walk is broken"
+
+
+def test_every_project_scoped_table_has_isolation_case(app):
+    scoped_tables = {
+        m.local_table.name for m in Base.registry.mappers if issubclass(m.class_, ProjectScoped)
+    }
+    covered = {case.table for case in ISOLATION_CASES}
+    assert scoped_tables <= covered | CHILD_TABLES.keys(), (
+        f"没有隔离用例的表: {scoped_tables - covered - CHILD_TABLES.keys()}"
+    )
+    assert set(CHILD_TABLES.values()) <= covered, "CHILD_TABLES 的父表必须有隔离用例"
+
+
+def test_table_walk_is_not_vacuous(app):
+    assert [m for m in Base.registry.mappers if m.local_table.name not in GLOBAL_TABLES]
+
+
+EXCLUDED_PREFIXES = ("/api/v1/auth", "/api/v1/orgs/", "/api/v1/setup", "/healthz")
+
+
+def test_resource_routes_require_project_scope(app):
+    checked = 0
+    for route in _api_routes(app):
+        if route.path.startswith(EXCLUDED_PREFIXES):
+            continue
+        checked += 1
+        assert project_scope in _all_dependency_calls(route.dependant), (
+            f"{route.path} 没有 project_scope 依赖"
+        )
+    assert checked, "no resource routes checked"

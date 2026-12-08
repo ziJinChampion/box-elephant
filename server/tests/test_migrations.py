@@ -26,3 +26,10 @@ async def test_expected_tables_exist(db: AsyncSession) -> None:
         "invites",
         "api_keys",
     }
+
+
+async def test_invites_role_check_constraint_exists(db: AsyncSession) -> None:
+    rows = await db.execute(
+        text("SELECT conname FROM pg_constraint WHERE conrelid = 'invites'::regclass")
+    )
+    assert "ck_invites_role" in {r[0] for r in rows}

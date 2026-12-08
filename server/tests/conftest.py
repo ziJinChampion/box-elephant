@@ -1,3 +1,4 @@
+import importlib
 import os
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -14,10 +15,18 @@ from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
 from box_elephant.app import create_app
-from box_elephant.db import get_engine
+from box_elephant.db import get_engine, get_sessionmaker
 from box_elephant.redis import get_redis
 from box_elephant.settings import get_settings
 from tests.factories import OPEN_CLIENTS
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Isolation cases register themselves on import; load every tests/**/isolation_*.py.
+    root = Path(__file__).parent
+    for path in sorted(root.rglob("isolation_*.py")):
+        importlib.import_module(".".join(path.relative_to(root.parent).with_suffix("").parts))
+
 
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 
@@ -25,6 +34,7 @@ ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 def _clear_caches() -> None:
     get_settings.cache_clear()
     get_engine.cache_clear()
+    get_sessionmaker.cache_clear()
     get_redis.cache_clear()
 
 
@@ -35,7 +45,7 @@ def _env() -> Iterator[None]:
         os.environ["BE_REDIS_URL"] = (
             f"redis://{r.get_container_host_ip()}:{r.get_exposed_port(6379)}/0"
         )
-        os.environ["BE_SECRET_KEY"] = "test-secret"
+        os.environ["BE_SECRET_KEY"] = "test-secret-key-0123456789abcdef-xyz"
         _clear_caches()
         command.upgrade(Config(str(ALEMBIC_INI)), "head")
         yield

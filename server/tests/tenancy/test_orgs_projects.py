@@ -274,6 +274,37 @@ async def test_remove_one_of_two_owners_is_204(app, db):
     assert (await a.delete(f"/api/v1/orgs/{org.id}/members/{b_id}")).status_code == 204
 
 
+async def test_concurrent_mutual_owner_removal_keeps_one_owner(app, db):
+    import asyncio
+
+    from sqlalchemy import func, select
+
+    from box_elephant.tenancy.models import Membership, Org
+
+    a, project = await project_client(app, db)
+    org = await db.get(Org, project.org_id)
+    b, _ = await project_client(app, db, role="owner", org=org)
+    org_id = org.id
+    a_id = (await a.get("/api/v1/auth/me")).json()["user"]["id"]
+    b_id = (await b.get("/api/v1/auth/me")).json()["user"]["id"]
+    ra, rb = await asyncio.gather(
+        a.delete(f"/api/v1/orgs/{org_id}/members/{b_id}"),
+        b.delete(f"/api/v1/orgs/{org_id}/members/{a_id}"),
+    )
+    codes = sorted([ra.status_code, rb.status_code])
+    assert codes[0] in (204, 401, 404) and codes[1] in (204, 401, 404, 409), codes
+    assert 500 not in codes
+    db.expire_all()
+    owners = (
+        await db.execute(
+            select(func.count())
+            .select_from(Membership)
+            .where(Membership.org_id == org_id, Membership.role == "owner")
+        )
+    ).scalar_one()
+    assert owners >= 1
+
+
 async def test_signup_disabled_body(client):
     resp = await client.post(
         "/api/v1/auth/signup",

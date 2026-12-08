@@ -45,8 +45,13 @@ def get_engine() -> AsyncEngine:
     return create_async_engine(get_settings().database_url)
 
 
+@lru_cache
+def get_sessionmaker() -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(get_engine(), expire_on_commit=False)
+
+
 async def get_session() -> AsyncIterator[AsyncSession]:
-    async with async_sessionmaker(get_engine(), expire_on_commit=False)() as session:
+    async with get_sessionmaker()() as session:
         try:
             yield session
             await session.commit()

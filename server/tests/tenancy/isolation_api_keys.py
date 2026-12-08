@@ -12,6 +12,7 @@ async def _create(client: AsyncClient) -> str:
 register(
     IsolationCase(
         name="api_keys",
+        table="api_keys",
         create=_create,
         item=lambda id: ("DELETE", f"/api/v1/api-keys/{id}"),
         list_url="/api/v1/api-keys",

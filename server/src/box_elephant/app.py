@@ -3,6 +3,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from box_elephant.db import get_engine
+from box_elephant.errors import install_error_handlers
 from box_elephant.redis import get_redis
 from box_elephant.tenancy.routes import router as tenancy_router
 
@@ -27,5 +28,6 @@ def create_app() -> FastAPI:
             {"status": "ok" if ok else "degraded", **result}, status_code=200 if ok else 503
         )
 
+    install_error_handlers(app)
     app.include_router(tenancy_router)
     return app
