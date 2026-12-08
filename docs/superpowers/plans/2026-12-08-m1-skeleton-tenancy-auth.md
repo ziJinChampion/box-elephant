@@ -331,7 +331,7 @@ git commit -m "feat(tenancy): data model and security primitives"
   - `async def make_user(db, email="user@example.com", password="password123") -> User`
   - `async def make_org(db, owner: User, name="Org") -> tuple[Org, Project]`
   - `async def login(client, email, password="password123") -> None`（调登录接口，cookie 留在 client 上）
-- 登录限速：Redis 键 `login_fail:{归一化邮箱}:{客户端 IP}`。校验密码前先读，值 ≥ 10 返回 429。失败时 `INCR` 并 `EXPIRE 900`；成功时 `DEL`。Redis 报错时放行并记一条 warning 日志（不因为 Redis 故障锁死登录）。
+- 登录限速：Redis 键 `login_fail:{归一化邮箱}:{客户端 IP}`。校验密码前先在一个 MULTI/EXEC 里执行 `SET key 0 EX 900 NX` 和 `INCR` 原子地占用一次尝试，计数 > 10 返回 429；成功时 `DEL`。接受邀请（已有账号的分支）共用同一个计数。（执行中修订：原先的“先读、失败后再加一”在并发下可被绕过。）Redis 报错时放行并记一条 warning 日志（不因为 Redis 故障锁死登录）。
 - 用户不存在时也执行一次 `verify_password`（对一个固定的假哈希），避免通过响应时间判断邮箱是否存在。
 
 - [ ] **Step 1：写失败的测试**
