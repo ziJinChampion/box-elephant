@@ -1,4 +1,5 @@
 import logging
+import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -9,8 +10,8 @@ from box_elephant.redis import get_redis
 from box_elephant.settings import get_settings
 from box_elephant.tenancy import service
 from box_elephant.tenancy.models import Membership, Org, Project, Session, User
-from box_elephant.tenancy.schemas import Credentials
-from box_elephant.tenancy.scope import SESSION_COOKIE, current_user
+from box_elephant.tenancy.schemas import ApiKeyCreate, ApiKeyCreated, ApiKeyOut, Credentials
+from box_elephant.tenancy.scope import SESSION_COOKIE, Scope, current_user, require_owner
 from box_elephant.tenancy.security import hash_token
 
 log = logging.getLogger(__name__)
@@ -126,3 +127,40 @@ async def me(db: SessionDep, user: Annotated[User, Depends(current_user)]) -> di
             }
         )
     return {"user": {"id": str(user.id), "email": user.email}, "orgs": orgs}
+
+
+async def _key_manager(scope: Annotated[Scope, Depends(require_owner)]) -> Scope:
+    if scope.principal.user_id is None:
+        raise HTTPException(status_code=403, detail="API keys cannot manage API keys")
+    return scope
+
+
+KeyManager = Annotated[Scope, Depends(_key_manager)]
+
+
+@router.get("/api-keys")
+async def list_api_keys(db: SessionDep, scope: KeyManager) -> list[ApiKeyOut]:
+    keys = await service.list_api_keys(db, scope.project_id)
+    return [
+        ApiKeyOut(
+            id=k.id,
+            name=k.name,
+            prefix=k.prefix,
+            last_used_at=k.last_used_at,
+            created_at=k.created_at,
+        )
+        for k in keys
+    ]
+
+
+@router.post("/api-keys", status_code=201)
+async def create_api_key(body: ApiKeyCreate, db: SessionDep, scope: KeyManager) -> ApiKeyCreated:
+    key, plain = await service.create_api_key(db, scope.project_id, body.name)
+    return ApiKeyCreated(id=key.id, name=key.name, prefix=key.prefix, key=plain)
+
+
+@router.delete("/api-keys/{key_id}", status_code=204)
+async def delete_api_key(key_id: uuid.UUID, db: SessionDep, scope: KeyManager) -> Response:
+    if not await service.delete_api_key(db, scope.project_id, key_id):
+        raise HTTPException(status_code=404, detail="api key not found")
+    return Response(status_code=204)

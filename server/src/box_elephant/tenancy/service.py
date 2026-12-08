@@ -1,11 +1,13 @@
 import secrets
+import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import exists, select, text
+from sqlalchemy import delete, exists, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from box_elephant.tenancy.models import Membership, Org, Project, Session, User
+from box_elephant.tenancy.models import ApiKey, Membership, Org, Project, Session, User
 from box_elephant.tenancy.security import (
+    API_KEY_PREFIX,
     SESSION_PREFIX,
     hash_password,
     new_token,
@@ -65,3 +67,30 @@ async def authenticate(db: AsyncSession, email: str, password: str) -> User | No
         verify_password(password, _DUMMY_HASH)  # equalise timing with the real-user path
         return None
     return user if verify_password(password, user.password_hash) else None
+
+
+async def list_api_keys(db: AsyncSession, project_id: uuid.UUID) -> list[ApiKey]:
+    return list(
+        (
+            await db.execute(
+                select(ApiKey).where(ApiKey.project_id == project_id).order_by(ApiKey.created_at)
+            )
+        ).scalars()
+    )
+
+
+async def create_api_key(db: AsyncSession, project_id: uuid.UUID, name: str) -> tuple[ApiKey, str]:
+    plain, key_hash = new_token(API_KEY_PREFIX)
+    key = ApiKey(project_id=project_id, name=name, prefix=plain[:8], key_hash=key_hash)
+    db.add(key)
+    await db.flush()
+    return key, plain
+
+
+async def delete_api_key(db: AsyncSession, project_id: uuid.UUID, key_id: uuid.UUID) -> bool:
+    deleted = await db.execute(
+        delete(ApiKey)
+        .where(ApiKey.id == key_id, ApiKey.project_id == project_id)
+        .returning(ApiKey.id)
+    )
+    return deleted.scalar_one_or_none() is not None

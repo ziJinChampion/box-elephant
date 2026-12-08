@@ -17,6 +17,7 @@ from box_elephant.app import create_app
 from box_elephant.db import get_engine
 from box_elephant.redis import get_redis
 from box_elephant.settings import get_settings
+from tests.factories import OPEN_CLIENTS
 
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 
@@ -63,6 +64,8 @@ async def db(app: FastAPI) -> AsyncIterator[AsyncSession]:
 @pytest_asyncio.fixture(loop_scope="session", autouse=True)
 async def _cleanup(request: pytest.FixtureRequest) -> AsyncIterator[None]:
     yield
+    while OPEN_CLIENTS:
+        await OPEN_CLIENTS.pop().aclose()
     if "_env" not in request.fixturenames and "app" not in request.fixturenames:
         return
     async with get_engine().begin() as conn:
