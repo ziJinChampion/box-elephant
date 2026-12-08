@@ -1,11 +1,12 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response, UploadFile
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.datastructures import UploadFile
 
 from box_elephant.db import SessionDep
-from box_elephant.errors import TooLarge
+from box_elephant.errors import Invalid, TooLarge
 from box_elephant.skills import service
 from box_elephant.skills.models import SkillVersion
 from box_elephant.skills.parser import MAX_ZIP_BYTES, parse_skill_zip
@@ -19,6 +20,21 @@ from box_elephant.tenancy.scope import Scope, project_scope
 
 router = APIRouter(prefix="/api/v1/skills")
 ScopeDep = Annotated[Scope, Depends(project_scope)]
+
+
+_MULTIPART_OVERHEAD = 64 * 1024
+
+
+async def _read_upload(request: Request) -> bytes:
+    """Check Content-Length before the form is parsed (parsing spools the body to disk)."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_ZIP_BYTES + _MULTIPART_OVERHEAD:
+        raise TooLarge("skill is too large")
+    async with request.form() as form:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise Invalid("file field required")
+        return await _read_zip(file)
 
 
 async def _read_zip(file: UploadFile) -> bytes:
@@ -59,16 +75,16 @@ async def get_skill(skill_id: uuid.UUID, db: SessionDep, scope: ScopeDep) -> Ski
 
 
 @router.post("", status_code=201)
-async def create_skill(file: UploadFile, db: SessionDep, scope: ScopeDep) -> SkillOut:
-    parsed = parse_skill_zip(await _read_zip(file))
+async def create_skill(request: Request, db: SessionDep, scope: ScopeDep) -> SkillOut:
+    parsed = parse_skill_zip(await _read_upload(request))
     return SkillOut.model_validate(await service.create_skill(db, scope, parsed))
 
 
 @router.post("/{skill_id}/versions", status_code=201)
 async def add_version(
-    skill_id: uuid.UUID, file: UploadFile, db: SessionDep, scope: ScopeDep
+    skill_id: uuid.UUID, request: Request, db: SessionDep, scope: ScopeDep
 ) -> Response:
-    parsed = parse_skill_zip(await _read_zip(file))
+    parsed = parse_skill_zip(await _read_upload(request))
     sv, created = await service.add_version(db, scope, skill_id, parsed)
     out = await _version_out(db, sv)
     return JSONResponse(out.model_dump(mode="json"), status_code=201 if created else 200)

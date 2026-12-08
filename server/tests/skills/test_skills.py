@@ -169,3 +169,18 @@ async def test_load_skill_version_and_read_file(app, db):
     with pytest.raises(NotFound):
         await service.read_skill_file(db, scope_b, sv.id, "SKILL.md")
     assert (await db.execute(select(func.count()).select_from(SkillVersion))).scalar_one() == 1
+
+
+async def test_huge_content_length_is_413_before_parsing(app, db):
+    c, _ = await project_client(app, db)
+    resp = await c.post(
+        URL, files=up(make_skill_zip()), headers={"Content-Length": str(10 * 1024**3)}
+    )
+    assert resp.status_code == 413
+    assert resp.json() == {"detail": "skill is too large"}
+
+
+async def test_missing_file_field_is_422(app, db):
+    c, _ = await project_client(app, db)
+    resp = await c.post(URL, data={"other": "x"})
+    assert resp.status_code == 422

@@ -1,7 +1,6 @@
 import hashlib
 import io
 import json
-import lzma
 import re
 import zipfile
 import zlib
@@ -21,7 +20,6 @@ _NOT_A_ZIP = "not a valid zip file"
 _ZIP_ERRORS = (
     zipfile.BadZipFile,
     zlib.error,
-    lzma.LZMAError,
     EOFError,
     NotImplementedError,  # unsupported compression method
     RuntimeError,  # encrypted entry
@@ -67,6 +65,10 @@ def _unpack(zf: zipfile.ZipFile) -> dict[str, bytes]:
             _check_path(raw.rstrip("/"))
             continue
         _check_path(raw)
+        # bzip2/lzma readers do not bound their output per read(), so a bomb would expand
+        # by gigabytes before the byte count could stop it.
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise Invalid(_NOT_A_ZIP)
         if raw in files:
             raise Invalid(f"invalid path: {raw}")
         # Count real decompressed bytes; the size declared in the header is not trusted.
@@ -96,8 +98,8 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         # Aliases allow exponential expansion from a tiny document; frontmatter needs none.
         if any(isinstance(e, yaml.AliasEvent) for e in yaml.parse(raw)):
             raise Invalid("invalid frontmatter")
-        data = yaml.safe_load(raw)
-        json.dumps(data, allow_nan=False)  # must be storable as JSONB
+        # Make it storable as JSONB: dates become strings, NaN/Infinity are rejected.
+        data = json.loads(json.dumps(yaml.safe_load(raw), default=str, allow_nan=False))
     except (yaml.YAMLError, TypeError, ValueError, RecursionError):
         raise Invalid("invalid frontmatter") from None
     if not isinstance(data, dict):

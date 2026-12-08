@@ -57,7 +57,7 @@ async def get_skill(
 ) -> Skill:
     stmt = scoped(Skill, scope).where(Skill.id == skill_id, Skill.archived_at.is_(None))
     if lock:
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     skill = (await db.execute(stmt)).scalar_one_or_none()
     if skill is None:
         raise NotFound("skill not found")

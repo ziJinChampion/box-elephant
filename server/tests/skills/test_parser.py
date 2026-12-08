@@ -184,3 +184,20 @@ def test_nul_in_path_is_rejected():
     with pytest.raises(Invalid) as e:
         parse_skill_zip(data)
     assert e.value.detail.startswith("invalid path:")
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_bzip2_and_lzma_entries_are_rejected_by_method(method):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", method) as zf:
+        zf.writestr("SKILL.md", SKILL_MD)
+    with pytest.raises(Invalid) as e:
+        parse_skill_zip(buf.getvalue())
+    assert e.value.detail == "not a valid zip file"
+
+
+def test_yaml_dates_are_stored_as_strings_but_nan_is_rejected():
+    ok = skill_md("name: ok\ndescription: d\ndate: 2025-01-01")
+    assert parse_skill_zip(make_zip({"SKILL.md": ok})).frontmatter["date"] == "2025-01-01"
+    with pytest.raises(Invalid):
+        parse_skill_zip(make_zip({"SKILL.md": skill_md("name: ok\ndescription: d\nx: .nan")}))
