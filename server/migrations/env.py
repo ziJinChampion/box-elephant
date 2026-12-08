@@ -4,6 +4,7 @@ from alembic import context
 from sqlalchemy import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from box_elephant.agents import models as agent_models  # noqa: F401
 from box_elephant.db import Base
 from box_elephant.gateway import models as gateway_models  # noqa: F401
 from box_elephant.mcp_servers import models as mcp_server_models  # noqa: F401

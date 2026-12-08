@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
+from box_elephant.agents.routes import router as agents_router
 from box_elephant.db import get_engine
 from box_elephant.errors import install_error_handlers
 from box_elephant.gateway.routes import router as gateway_router
@@ -36,4 +37,5 @@ def create_app() -> FastAPI:
     app.include_router(gateway_router)
     app.include_router(mcp_servers_router)
     app.include_router(skills_router)
+    app.include_router(agents_router)
     return app
