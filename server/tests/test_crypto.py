@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from box_elephant.crypto import SecretDecryptError, decrypt_secret, encrypt_secret, redact
 from box_elephant.settings import get_settings
@@ -29,7 +30,7 @@ def test_wrong_key_raises(_settings: pytest.MonkeyPatch) -> None:
     assert str(exc.value) == "secret cannot be decrypted"
 
 
-@pytest.mark.parametrize("token", ["v1:garbage", "abc", ""])
+@pytest.mark.parametrize("token", ["v1:garbage", "v1:é", "abc", ""])
 def test_garbage_and_missing_prefix_raise(token: str) -> None:
     with pytest.raises(SecretDecryptError) as exc:
         decrypt_secret(token)
@@ -38,3 +39,12 @@ def test_garbage_and_missing_prefix_raise(token: str) -> None:
 
 def test_redact() -> None:
     assert redact("key sk-abc failed", "sk-abc", "") == "key *** failed"
+
+
+def test_settings_errors_are_not_reported_as_decrypt_errors(
+    _settings: pytest.MonkeyPatch,
+) -> None:
+    _settings.setenv("BE_SECRET_KEY", "too-short")
+    get_settings.cache_clear()
+    with pytest.raises(ValidationError):
+        decrypt_secret("v1:garbage")

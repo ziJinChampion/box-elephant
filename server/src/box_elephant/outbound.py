@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import socket
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -10,16 +11,44 @@ import httpx
 from box_elephant.errors import Invalid
 from box_elephant.settings import get_settings
 
+DNS_TIMEOUT = 5.0
+
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
+_IPV4_COMPAT = ipaddress.IPv6Network("::/96")
+# Never public: local-use NAT64 (embedding is operator-defined) and deprecated site-local.
+_ALWAYS_PRIVATE = (ipaddress.IPv6Network("64:ff9b:1::/48"), ipaddress.IPv6Network("fec0::/10"))
+
+# Only kwargs that cannot change where or how the request is routed (proxy, mounts,
+# trust_env, verify, ... could bypass the guard or TLS checks).
+_ALLOWED_CLIENT_KWARGS = frozenset(
+    {"headers", "timeout", "base_url", "auth", "params", "cookies", "event_hooks"}
+)
+
 
 class BlockedDestination(Exception):
     def __init__(self) -> None:
         super().__init__("destination not allowed")
 
 
+def _is_public_v4(addr: ipaddress.IPv4Address) -> bool:
+    return addr.is_global and not addr.is_multicast
+
+
 def is_public_ip(ip: str) -> bool:
     addr = ipaddress.ip_address(ip)
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address):
+        return _is_public_v4(addr)
+    # IPv6 forms that embed an IPv4 address are judged by the embedded address.
+    if addr.ipv4_mapped is not None:
+        return _is_public_v4(addr.ipv4_mapped)
+    if any(addr in net for net in _ALWAYS_PRIVATE):
+        return False
+    if addr in _NAT64 or addr in _IPV4_COMPAT:
+        return _is_public_v4(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    if addr.sixtofour is not None:
+        return _is_public_v4(addr.sixtofour)
+    if addr.teredo is not None:
+        return all(map(_is_public_v4, addr.teredo))
     return addr.is_global and not addr.is_multicast
 
 
@@ -45,8 +74,9 @@ async def _getaddrinfo(host: str, port: int) -> list[Any]:
 
 async def resolve_checked(host: str, port: int) -> list[str]:
     try:
-        infos = await _getaddrinfo(host, port)
-    except (OSError, UnicodeError):  # socket.gaierror is an OSError
+        async with asyncio.timeout(DNS_TIMEOUT):
+            infos = await _getaddrinfo(host, port)
+    except (OSError, UnicodeError):  # socket.gaierror and TimeoutError are OSErrors
         raise BlockedDestination from None
     addrs = list(dict.fromkeys(str(info[4][0]) for info in infos))
     if not addrs:
@@ -57,29 +87,56 @@ async def resolve_checked(host: str, port: int) -> list[str]:
 
 
 class GuardedTransport(httpx.AsyncBaseTransport):
-    def __init__(self, inner: httpx.AsyncBaseTransport | None = None) -> None:
-        self._inner = inner or httpx.AsyncHTTPTransport()
+    """One inner transport (connection pool) per (scheme, host, port).
+
+    httpcore pools by the address it connects to; with IP pinning that is the IP, so two
+    hostnames on one IP would otherwise share a TLS connection verified for only one of them.
+    """
+
+    def __init__(
+        self, inner_factory: Callable[[], httpx.AsyncBaseTransport] = httpx.AsyncHTTPTransport
+    ) -> None:
+        self._inner_factory = inner_factory
+        self._inners: dict[tuple[str, str, int], httpx.AsyncBaseTransport] = {}
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         url = request.url
         if url.scheme not in ("http", "https"):
             raise BlockedDestination
-        if not get_settings().allow_private_network:
-            host = url.raw_host.decode("ascii")  # IDNA-encoded, as DNS and SNI expect
-            addrs = await resolve_checked(host, url.port or (443 if url.scheme == "https" else 80))
-            # Connect to the validated IP so a later DNS change cannot redirect us; TLS still
-            # verifies the certificate against the original hostname via sni_hostname.
-            request.extensions = {**request.extensions, "sni_hostname": host}
-            request.headers.setdefault("Host", url.netloc.decode("ascii"))
-            request.url = url.copy_with(host=addrs[0])
-        return await self._inner.handle_async_request(request)
+        host = url.raw_host.decode("ascii")  # IDNA-encoded, as DNS and SNI expect
+        port = url.port or (443 if url.scheme == "https" else 80)
+        key = (url.scheme, host, port)
+        if key not in self._inners:
+            self._inners[key] = self._inner_factory()
+        inner = self._inners[key]
+        if get_settings().allow_private_network:
+            return await inner.handle_async_request(request)
+        addrs = await resolve_checked(host, port)
+        # Connect to the validated IP so a later DNS change cannot redirect us; TLS still
+        # verifies the certificate against the original hostname via sni_hostname.
+        # A new Request keeps the caller's (and response.request's) URL untouched.
+        headers = request.headers.copy()
+        headers.setdefault("Host", url.netloc.decode("ascii"))
+        pinned = httpx.Request(
+            request.method,
+            url.copy_with(host=addrs[0]),
+            headers=headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": host},
+        )
+        response = await inner.handle_async_request(pinned)
+        response.request = request
+        return response
 
     async def aclose(self) -> None:
-        await self._inner.aclose()
+        inners, self._inners = list(self._inners.values()), {}
+        for inner in inners:
+            await inner.aclose()
 
 
 def guarded_client(**kwargs: Any) -> httpx.AsyncClient:
-    if "transport" in kwargs or "follow_redirects" in kwargs:
-        raise TypeError("guarded_client does not allow overriding transport or follow_redirects")
+    rejected = set(kwargs) - _ALLOWED_CLIENT_KWARGS
+    if rejected:
+        raise TypeError(f"guarded_client does not accept: {', '.join(sorted(rejected))}")
     kwargs.setdefault("timeout", 30.0)
     return httpx.AsyncClient(transport=GuardedTransport(), follow_redirects=False, **kwargs)

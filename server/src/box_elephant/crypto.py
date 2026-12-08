@@ -28,11 +28,12 @@ def encrypt_secret(plaintext: str) -> str:
 
 
 def decrypt_secret(token: str) -> str:
+    fernet = _fernet(get_settings().secret_key)  # settings errors must surface as themselves
     if not token.startswith(_PREFIX):
         raise SecretDecryptError
     try:
-        return _fernet(get_settings().secret_key).decrypt(token[len(_PREFIX) :]).decode()
-    except (InvalidToken, ValueError):
+        return fernet.decrypt(token[len(_PREFIX) :].encode("ascii")).decode()
+    except (InvalidToken, UnicodeError):
         raise SecretDecryptError from None
 
 
