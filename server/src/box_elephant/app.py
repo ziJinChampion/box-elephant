@@ -1,0 +1,29 @@
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+from box_elephant.db import get_engine
+from box_elephant.redis import get_redis
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="Box Elephant")
+
+    @app.get("/healthz")
+    async def healthz() -> JSONResponse:
+        result = {"postgres": "ok", "redis": "ok"}
+        try:
+            async with get_engine().connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        except Exception:
+            result["postgres"] = "error"
+        try:
+            await get_redis().ping()
+        except Exception:
+            result["redis"] = "error"
+        ok = all(v == "ok" for v in result.values())
+        return JSONResponse(
+            {"status": "ok" if ok else "degraded", **result}, status_code=200 if ok else 503
+        )
+
+    return app

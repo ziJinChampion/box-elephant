@@ -1,0 +1,76 @@
+import os
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+import pytest_asyncio
+from alembic import command
+from alembic.config import Config
+from fastapi import FastAPI
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
+
+from box_elephant.app import create_app
+from box_elephant.db import get_engine
+from box_elephant.redis import get_redis
+from box_elephant.settings import get_settings
+
+ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
+
+
+def _clear_caches() -> None:
+    get_settings.cache_clear()
+    get_engine.cache_clear()
+    get_redis.cache_clear()
+
+
+@pytest.fixture(scope="session")
+def _env() -> Iterator[None]:
+    with PostgresContainer("postgres:16", driver="asyncpg") as pg, RedisContainer("redis:7") as r:
+        os.environ["BE_DATABASE_URL"] = pg.get_connection_url()
+        os.environ["BE_REDIS_URL"] = (
+            f"redis://{r.get_container_host_ip()}:{r.get_exposed_port(6379)}/0"
+        )
+        os.environ["BE_SECRET_KEY"] = "test-secret"
+        _clear_caches()
+        command.upgrade(Config(str(ALEMBIC_INI)), "head")
+        yield
+        _clear_caches()
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def app(_env: None) -> AsyncIterator[FastAPI]:
+    yield create_app()
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        yield c
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def db(app: FastAPI) -> AsyncIterator[AsyncSession]:
+    async with AsyncSession(get_engine(), expire_on_commit=False) as session:
+        yield session
+
+
+@pytest_asyncio.fixture(loop_scope="session", autouse=True)
+async def _cleanup(request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    yield
+    if "_env" not in request.fixturenames and "app" not in request.fixturenames:
+        return
+    async with get_engine().begin() as conn:
+        rows = await conn.execute(
+            text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        )
+        tables = [t for (t,) in rows if t != "alembic_version"]
+        if tables:
+            names = ", ".join(f'"{t}"' for t in tables)
+            await conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
+    await get_redis().flushdb()

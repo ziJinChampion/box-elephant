@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: box_elephant
+      POSTGRES_USER: box_elephant
+      POSTGRES_PASSWORD: box_elephant
+    ports:
+      - "5432:5432"
+  redis:
+    image: redis:7
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
