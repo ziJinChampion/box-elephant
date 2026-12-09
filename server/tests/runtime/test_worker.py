@@ -401,6 +401,23 @@ async def test_build_error_fails_run_with_clear_message(app, db, monkeypatch, wo
     await wait_for_status(db, nxt.id, "success")
 
 
+async def test_build_failure_is_logged(app, db, monkeypatch, worker, caplog):
+    env = await _env(app, db, monkeypatch)
+    agent_id = await _agent(env)
+    async with get_engine().begin() as conn:
+        await conn.execute(
+            text("UPDATE models SET archived_at = now() WHERE id = :id"),
+            {"id": uuid.UUID(env.model_id)},
+        )
+    with caplog.at_level("WARNING", logger="box_elephant.runtime.worker"):
+        run = await _new_run(db, env, agent_id)
+        await wait_for_status(db, run.id, "error")
+    (record,) = [r for r in caplog.records if str(run.id) in r.getMessage()]
+    assert record.levelname == "WARNING"
+    assert f"model is archived or missing: {env.model_id}" in record.getMessage()
+    assert SECRET not in caplog.text
+
+
 async def test_model_error_is_redacted(app, db, monkeypatch, worker):
     env = await _env(app, db, monkeypatch)
     env.models["main"] = RaisingChatModel(RuntimeError(f"bad key {SECRET}"))

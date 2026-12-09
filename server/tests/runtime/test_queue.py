@@ -10,7 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from box_elephant.db import get_engine
-from box_elephant.errors import Conflict, NotFound
+from box_elephant.errors import Conflict, Invalid, NotFound
 from box_elephant.redis import get_blocking_redis, get_redis
 from box_elephant.runtime import queue
 from box_elephant.runtime.checkpoint import checkpoint_dsn, get_checkpointer
@@ -445,3 +445,132 @@ async def test_cancel_racing_a_claim_does_not_overwrite_running_run(app, db):
     row = await _run(db, run.id)
     assert row.status == "running" and row.worker_id == "w" and row.cancel_requested
     assert (await _thread(db, thread.id)).status == "busy"
+
+
+# --- interrupts ---
+
+APPROVE = {
+    "type": "object",
+    "properties": {"type": {"const": "approve"}},
+    "required": ["type"],
+    "additionalProperties": False,
+}
+
+
+def _intr(id_: str, agent_path: list[str] | None = None) -> dict:
+    return {
+        "id": id_,
+        "value": {"type": "tool_approval"},
+        "response_schema": APPROVE,
+        "task_id": "t1",
+        "agent_path": agent_path or ["bot"],
+    }
+
+
+DONE = {"error": None, "usage": {}, "catalog_hashes": {}}
+
+
+async def _claimed_on(db, scope, agent_id, thread_id) -> queue.ClaimedRun:
+    await queue.create_run(db, scope, thread_id, _spec(agent_id))
+    claimed = await queue.claim("w")
+    assert claimed is not None
+    return claimed
+
+
+async def _interrupted_thread(db, scope, agent_id, *intrs: dict) -> Thread:
+    thread, _ = await _new_run(db, scope, agent_id)
+    claimed = await queue.claim("w")
+    assert claimed is not None
+    assert await queue.finish(claimed, "interrupted", **DONE, interrupts=list(intrs))
+    return thread
+
+
+async def test_finish_writes_interrupts_and_keeps_thread_interrupted(app, db):
+    _, scope, agent_id = await _setup(app, db)
+    thread = await _interrupted_thread(db, scope, agent_id, _intr("x"))
+    row = await _thread(db, thread.id)
+    assert row.interrupts == [_intr("x")] and row.status == "interrupted"
+
+    claimed = await _claimed_on(db, scope, agent_id, thread.id)
+    assert await queue.finish(claimed, "error", **DONE, interrupts=None)
+    row = await _thread(db, thread.id)
+    assert row.interrupts == [_intr("x")] and row.status == "interrupted"
+
+    claimed = await _claimed_on(db, scope, agent_id, thread.id)
+    assert await queue.finish(claimed, "success", **DONE, interrupts=[])
+    row = await _thread(db, thread.id)
+    assert row.interrupts == [] and row.status == "idle"
+
+
+async def test_fenced_attempt_cannot_write_interrupts(app, db):
+    _, scope, agent_id = await _setup(app, db)
+    thread, run = await _new_run(db, scope, agent_id)
+    first = await queue.claim("w")
+    assert first is not None
+    impostor = dataclasses.replace(first, worker_id="w2")
+    assert await queue.finish(impostor, "interrupted", **DONE, interrupts=[_intr("x")]) is False
+    await _make_stale(run.id)
+    assert await queue.sweep() == [(run.id, "pending")]
+    assert await queue.claim("w") is not None
+    assert await queue.finish(first, "interrupted", **DONE, interrupts=[_intr("x")]) is False
+    row = await _thread(db, thread.id)
+    assert row.interrupts == [] and row.status == "busy"
+
+
+async def test_cancelled_or_swept_run_leaves_thread_interrupted(app, db):
+    _, scope, agent_id = await _setup(app, db)
+    thread = await _interrupted_thread(db, scope, agent_id, _intr("x"))
+    queued = await queue.create_run(db, scope, thread.id, _spec(agent_id))
+    await queue.request_cancel(db, scope, thread.id, queued.id)
+    row = await _thread(db, thread.id)
+    assert row.status == "interrupted" and row.interrupts == [_intr("x")]
+
+    claimed = await _claimed_on(db, scope, agent_id, thread.id)
+    await _make_stale(claimed.id, attempts=3)
+    assert await queue.sweep() == [(claimed.id, "error")]
+    row = await _thread(db, thread.id)
+    assert row.status == "interrupted" and row.interrupts == [_intr("x")]
+
+
+async def test_finish_keeps_known_agent_path(app, db):
+    _, scope, agent_id = await _setup(app, db)
+    thread = await _interrupted_thread(db, scope, agent_id, _intr("x", ["a", "b"]))
+    claimed = await _claimed_on(db, scope, agent_id, thread.id)
+    assert await queue.finish(
+        claimed, "interrupted", **DONE, interrupts=[_intr("x", ["a"]), _intr("y", ["a", "c"])]
+    )
+    row = await _thread(db, thread.id)
+    assert row.interrupts == [_intr("x", ["a", "b"]), _intr("y", ["a", "c"])]
+
+
+@pytest.mark.parametrize(
+    ("resume", "detail"),
+    [
+        ("yes", "resume must be an object keyed by interrupt id"),
+        ([], "resume must be an object keyed by interrupt id"),
+        ({}, "resume must be an object keyed by interrupt id"),
+        ({"z": {"type": "approve"}}, "unknown interrupt id: z"),
+        ({"x": {"type": "approve"}, "z": {"type": "approve"}}, "unknown interrupt id: z"),
+        ({"x": {"type": "reject"}}, "invalid decision for interrupt x: 'approve' was expected"),
+        ({"x": {}}, "invalid decision for interrupt x: 'type' is a required property"),
+    ],
+)
+def test_validate_resume_rejects(resume, detail):
+    with pytest.raises(Invalid) as exc_info:
+        queue.validate_resume([_intr("x"), _intr("y")], resume)
+    assert exc_info.value.detail == detail
+
+
+def test_validate_resume_accepts_partial_answers():
+    resume = {"y": {"type": "approve"}}
+    assert queue.validate_resume([_intr("x"), _intr("y")], resume) == resume
+
+
+def test_validate_resume_truncates_long_messages():
+    schema = {"type": "object", "properties": {"m": {"const": "x" * 500}}}
+    intr = {**_intr("x"), "response_schema": schema}
+    with pytest.raises(Invalid) as exc_info:
+        queue.validate_resume([intr], {"x": {"m": "y"}})
+    prefix = "invalid decision for interrupt x: "
+    assert exc_info.value.detail.startswith(prefix)
+    assert len(exc_info.value.detail) == len(prefix) + 200

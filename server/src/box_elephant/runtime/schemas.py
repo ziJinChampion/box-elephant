@@ -14,6 +14,13 @@ class ThreadCreate(BaseModel):
     metadata: dict[str, Any] | None = None
 
 
+def by_task(interrupts: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for i in interrupts:
+        grouped.setdefault(i["task_id"], []).append(i)
+    return grouped
+
+
 class ThreadOut(BaseModel):
     thread_id: uuid.UUID
     created_at: datetime
@@ -32,6 +39,7 @@ class ThreadOut(BaseModel):
             metadata=thread.meta,
             status=thread.status,
             values=values,
+            interrupts=by_task(thread.interrupts),
         )
 
 

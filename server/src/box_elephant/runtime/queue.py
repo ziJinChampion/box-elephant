@@ -11,11 +11,12 @@ Lock order is always thread row, then run rows.
 import json
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+import jsonschema
 from redis.exceptions import RedisError
 from sqlalchemy import ColumnElement, and_, case, exists, func, select, text, tuple_, update
 from sqlalchemy.exc import IntegrityError
@@ -23,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from box_elephant.crypto import encrypt_secret
 from box_elephant.db import get_engine
-from box_elephant.errors import Conflict, NotFound
+from box_elephant.errors import Conflict, Invalid, NotFound
 from box_elephant.redis import get_redis
 from box_elephant.runtime.models import Run, Thread
 from box_elephant.settings import get_settings
@@ -52,7 +53,7 @@ class RunSpec:
     agent_id: uuid.UUID
     agent_version: int
     input: dict[str, Any] | None
-    command: dict[str, Any] | None  # None until M3b
+    command: dict[str, Any] | None  # {"resume": {interrupt id: answer}}; None for input
     context: dict[str, str]
     stream_modes: list[str]
     stream_subgraphs: bool
@@ -90,10 +91,11 @@ async def _settle_thread(
 ) -> None:
     """Caller holds the thread lock, so the EXISTS below sees every committed run."""
     active = exists().where(Run.thread_id == thread_id, Run.status.in_(ACTIVE))
+    pending = func.jsonb_array_length(Thread.interrupts) > 0
     await db.execute(
         update(Thread)
         .where(Thread.id == thread_id)
-        .values(status=case((active, "busy"), else_=_SETTLED[run_status]))
+        .values(status=case((active, "busy"), (pending, "interrupted"), else_=_SETTLED[run_status]))
     )
 
 
@@ -117,6 +119,22 @@ async def wake() -> None:
 
 
 # --- API side (scoped) ---
+
+
+def validate_resume(interrupts: Sequence[Mapping[str, Any]], resume: object) -> dict[str, Any]:
+    """Partial answers are allowed; every answer must fit its interrupt's response schema."""
+    if not isinstance(resume, dict) or not resume:
+        raise Invalid("resume must be an object keyed by interrupt id")
+    schemas = {i["id"]: i["response_schema"] for i in interrupts}
+    for id_, answer in resume.items():
+        if id_ not in schemas:
+            raise Invalid(f"unknown interrupt id: {id_}")
+        try:
+            jsonschema.validate(answer, schemas[id_])
+        except jsonschema.ValidationError as exc:
+            first = str(exc).splitlines()[0][:200]
+            raise Invalid(f"invalid decision for interrupt {id_}: {first}") from None
+    return resume
 
 
 async def create_thread(db: AsyncSession, scope: Scope, metadata: dict[str, Any]) -> Thread:
@@ -169,6 +187,13 @@ async def create_run(db: AsyncSession, scope: Scope, thread_id: uuid.UUID, spec:
             )
         ).all()
     )
+    command = None
+    if spec.command is not None:  # a resume answers the pending interrupts, so never queues
+        if counts:
+            raise Conflict("thread is busy")
+        if thread.status != "interrupted":
+            raise Conflict("thread is not interrupted")
+        command = {"resume": validate_resume(thread.interrupts, spec.command["resume"])}
     if spec.multitask_strategy == "reject" and counts:
         raise Conflict("thread is busy")
     if counts.get("pending", 0) >= MAX_QUEUED_PER_THREAD:
@@ -178,7 +203,7 @@ async def create_run(db: AsyncSession, scope: Scope, thread_id: uuid.UUID, spec:
         thread_id=thread.id,
         agent_id=spec.agent_id,
         agent_version=spec.agent_version,
-        kwargs={"input": spec.input, "command": spec.command},
+        kwargs={"input": spec.input, "command": command},
         context_enc=encrypt_secret(json.dumps(spec.context)) if spec.context else None,
         stream_modes=spec.stream_modes,
         stream_subgraphs=spec.stream_subgraphs,
@@ -321,7 +346,9 @@ async def finish(
     error: str | None,
     usage: dict[str, int],
     catalog_hashes: dict[str, str],
+    interrupts: list[dict[str, Any]] | None = None,
 ) -> bool:
+    """`interrupts` replaces the thread's pending interrupts; `None` leaves them as they are."""
     if status not in _SETTLED:
         raise ValueError(f"not a final run status: {status}")
     async with get_engine().begin() as conn:
@@ -342,6 +369,15 @@ async def finish(
         )
         if result.first() is None:
             return False
+        if interrupts is not None:
+            old = await conn.scalar(select(Thread.interrupts).where(Thread.id == run.thread_id))
+            # An attempt cut short before re-reaching a subagent's pause point does not know
+            # that interrupt's path; the one recorded when it was raised stays.
+            paths = {i["id"]: i["agent_path"] for i in old or []}
+            kept = [{**i, "agent_path": paths.get(i["id"], i["agent_path"])} for i in interrupts]
+            await conn.execute(
+                update(Thread).where(Thread.id == run.thread_id).values(interrupts=kept)
+            )
         await _settle_thread(conn, run.thread_id, status)
     await wake()
     return True

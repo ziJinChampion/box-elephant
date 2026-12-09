@@ -43,6 +43,7 @@ from box_elephant.runtime.schemas import (
     ThreadSearch,
     ThreadStateOut,
     ThreadSummary,
+    by_task,
 )
 from box_elephant.tenancy.scope import Scope, project_scope, scoped
 
@@ -60,7 +61,6 @@ STREAM_MODES = ("values", "updates", "messages-tuple", "custom")
 _ALWAYS = {"metadata", "error", "end"}
 # Rejected when given with a non-empty value; `None` means any non-empty value.
 _UNSUPPORTED_RUN_FIELDS: dict[str, str | None] = {
-    "command": None,
     "checkpoint": None,
     "checkpoint_id": None,
     "interrupt_before": None,
@@ -175,8 +175,23 @@ async def search_threads(body: ThreadSearch, db: SessionDep, scope: ScopeDep) ->
 async def get_thread_state(thread_id: uuid.UUID, db: SessionDep, scope: ScopeDep) -> ThreadStateOut:
     thread = await queue.get_thread(db, scope, thread_id)
     saved = await _checkpoint(thread.id)
+    tasks = [
+        {
+            "id": task_id,
+            "name": "tools",
+            "error": None,
+            "interrupts": interrupts,
+            "checkpoint": None,
+            "state": None,
+            "result": None,
+        }
+        for task_id, interrupts in by_task(thread.interrupts).items()
+    ]
     return ThreadStateOut(
         values={} if saved is None else _values(saved),
+        next=["tools"] * len(tasks),
+        tasks=tasks,
+        interrupts=thread.interrupts,
         metadata={} if saved is None else jsonable(saved.metadata),
         created_at=None if saved is None else saved.checkpoint["ts"],
         checkpoint=CheckpointRef(
@@ -206,6 +221,17 @@ def _check_input(value: Any) -> dict[str, Any]:
     messages = value["messages"]
     if not isinstance(messages, list) or not 1 <= len(messages) <= MAX_MESSAGES:
         raise Invalid(f"input.messages must be a list of 1 to {MAX_MESSAGES} messages")
+    return value
+
+
+def _check_command(value: Any) -> dict[str, Any]:
+    """Shape only: the answers are checked against the thread's interrupts under its lock."""
+    if not isinstance(value, dict):
+        raise Invalid("command must be an object")
+    for key in value.keys() - {"resume"}:
+        raise Invalid(f"unsupported field: command.{key}")
+    if "resume" not in value:
+        raise Invalid("command.resume is required")
     return value
 
 
@@ -246,13 +272,14 @@ def _stream_modes(stream_mode: str | list[str]) -> list[str]:
 
 async def _run_spec(db: AsyncSession, scope: Scope, body: RunCreate) -> queue.RunSpec:
     extra = body.model_extra or {}
-    if body.command is not None:
-        raise Invalid("unsupported field: command")
     for name, rejected in _UNSUPPORTED_RUN_FIELDS.items():
         value = extra.get(name)
         if value and (rejected is None or value == rejected):
             raise Invalid(f"unsupported field: {name}")
-    input_ = _check_input(body.input)
+    if (body.input is None) == (body.command is None):
+        raise Invalid("provide exactly one of input and command")
+    command = None if body.command is None else _check_command(body.command)
+    input_ = None if command is not None else _check_input(body.input)
     requested = _requested_version(body.config)
     context = _check_context(body.context)
     stream_modes = _stream_modes(body.stream_mode)
@@ -271,7 +298,7 @@ async def _run_spec(db: AsyncSession, scope: Scope, body: RunCreate) -> queue.Ru
         agent_id=agent.id,
         agent_version=agent_version,
         input=input_,
-        command=None,
+        command=command,
         context=context,
         stream_modes=stream_modes,
         stream_subgraphs=body.stream_subgraphs,

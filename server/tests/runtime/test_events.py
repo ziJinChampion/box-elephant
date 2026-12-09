@@ -61,6 +61,51 @@ def test_jsonable():
     assert out["set"] == [1]
 
 
+SCHEMA = {"type": "object"}
+
+
+@pytest.mark.parametrize(
+    ("schema", "kwargs", "expected"),
+    [
+        (None, {}, {"id": "x", "value": {"a": 1}}),
+        ({}, {}, {"id": "x", "value": {"a": 1}}),
+        (SCHEMA, {}, {"id": "x", "value": {"a": 1}, "response_schema": SCHEMA}),
+        (
+            None,
+            {"interrupt_paths": {"x": ["a", "b"]}, "root": "a"},
+            {"id": "x", "value": {"a": 1}, "agent_path": ["a", "b"]},
+        ),
+        (
+            None,
+            {"interrupt_paths": {"y": ["a", "b"]}, "root": "a"},
+            {"id": "x", "value": {"a": 1}, "agent_path": ["a"]},
+        ),
+    ],
+)
+def test_jsonable_interrupt(schema, kwargs, expected):
+    intr = Interrupt(value={"a": 1}, id="x", response_schema=schema)
+    assert jsonable(intr, **kwargs) == expected
+    nested = jsonable({"__interrupt__": (intr, intr)}, **kwargs)
+    assert nested == {"__interrupt__": [expected, expected]}
+
+
+class _Opaque:
+    def __str__(self) -> str:
+        return "opaque!"
+
+
+def test_jsonable_falls_back_to_str():
+    u, when = uuid.uuid4(), datetime.datetime(2026, 1, 1)
+    assert jsonable([u, when, _Opaque()]) == [str(u), str(when), "opaque!"]
+    assert jsonable({1: "a", None: "b"}) == {"1": "a", "None": "b"}
+
+
+def test_jsonable_non_finite_floats():
+    out = jsonable({"a": float("nan"), "b": [float("inf"), -float("inf")], "c": 1.5})
+    assert out == {"a": None, "b": [None, None], "c": 1.5}
+    json.dumps(out, allow_nan=False)
+
+
 def test_event_name():
     assert event_name("values", ()) == "values"
     assert event_name("updates", ("tools:abc", "tools:def")) == "updates|tools:abc|tools:def"

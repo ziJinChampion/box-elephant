@@ -10,12 +10,12 @@ import socket
 import time
 import traceback
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 
 from langchain_core.runnables import RunnableConfig
-from langgraph.types import StreamMode
+from langgraph.types import Command, PregelTask, StreamMode
 from redis.exceptions import RedisError
 
 from box_elephant.crypto import SecretDecryptError, decrypt_secret, redact
@@ -23,7 +23,7 @@ from box_elephant.db import get_sessionmaker
 from box_elephant.redis import get_blocking_redis
 from box_elephant.runtime import queue
 from box_elephant.runtime.checkpoint import get_checkpointer
-from box_elephant.runtime.events import EventWriter, event_name, write_end
+from box_elephant.runtime.events import EventWriter, event_name, jsonable, write_end
 from box_elephant.runtime.harness import BuildError, BuiltAgent, build_agent
 from box_elephant.runtime.queue import CANCEL_CHANNEL, WAKE_KEY, ClaimedRun
 from box_elephant.settings import get_settings
@@ -53,6 +53,26 @@ def _usage(run: ClaimedRun, built: BuiltAgent | None) -> dict[str, int]:
     return usage
 
 
+def pending_interrupts(
+    tasks: Sequence[PregelTask], paths: Mapping[str, list[str]], root: str
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": i.id,
+            "value": jsonable(i.value),
+            "response_schema": jsonable(i.response_schema),
+            "task_id": t.id,
+            "agent_path": list(paths.get(i.id, [root])),
+        }
+        for t in tasks
+        for i in t.interrupts
+    ]
+
+
+def _config(run: ClaimedRun) -> RunnableConfig:
+    return {"configurable": {"thread_id": str(run.thread_id)}}
+
+
 async def _build(run: ClaimedRun, forward: dict[str, str]) -> BuiltAgent:
     checkpointer = await get_checkpointer()
     async with get_sessionmaker()() as db:
@@ -70,19 +90,33 @@ async def _build(run: ClaimedRun, forward: dict[str, str]) -> BuiltAgent:
 
 async def _stream(run: ClaimedRun, built: BuiltAgent, writer: EventWriter) -> None:
     # The usage callback is already attached inside the graph (build_agent).
-    config: RunnableConfig = {
-        "configurable": {"thread_id": str(run.thread_id)},
-        "metadata": {"be_run_id": str(run.id)},
-    }
+    config: RunnableConfig = {**_config(run), "metadata": {"be_run_id": str(run.id)}}
     graph = built.graph
     state = await graph.aget_state(config)
-    input_ = run.kwargs["input"]
-    if state.metadata and state.metadata.get("be_run_id") == str(run.id):
+    input_: Any = run.kwargs["input"]
+    retry = (state.metadata or {}).get("be_run_id") == str(run.id)
+    resume = (run.kwargs.get("command") or {}).get("resume")
+    if resume:
+        # Not judged by be_run_id: a partial resume writes no new top-level checkpoint. Only
+        # answers to interrupts still pending go in, on first attempts and retries alike.
+        pending = {i.id for t in state.tasks for i in t.interrupts}
+        answers = {k: v for k, v in resume.items() if k in pending}
+        if answers:
+            input_ = Command(resume=answers)
+        elif state.next:
+            input_ = None  # an earlier attempt handed the answers over; carry on
+        else:
+            return
+    elif retry:
         if not state.next:
             return  # an earlier attempt finished the graph; only recording it was lost
         input_ = None  # resume from the checkpoint
-        if "values" in run.stream_modes:
-            await writer.write("values", state.values)
+    if retry and "values" in run.stream_modes:
+        await writer.write("values", state.values)
+    root: dict[str, Any] = {
+        "interrupt_paths": built.context.interrupt_paths,
+        "root": graph.name or "",
+    }
     async for item in graph.astream(
         input_,
         config,
@@ -94,7 +128,7 @@ async def _stream(run: ClaimedRun, built: BuiltAgent, writer: EventWriter) -> No
         ns, mode, chunk = cast(tuple[tuple[str, ...], str, Any], item)  # subgraphs=True shape
         if ns and not run.stream_subgraphs:
             continue
-        await writer.write(event_name(mode, ns), chunk)
+        await writer.write(event_name(mode, ns), chunk, **({} if ns else root))
 
 
 async def _settle(
@@ -110,6 +144,22 @@ async def _settle(
             await built.aclose()
         except Exception:
             logger.exception("closing the model of run %s failed", run.id)
+    interrupts = None
+    if built is not None and status is not None and not release:
+        try:
+            state = await built.graph.aget_state(_config(run))
+        except Exception as exc:
+            if status == "success":
+                raise  # left running: the sweep retries it, without re-running any tool
+            why = type(exc).__name__
+            logger.warning("could not read the interrupts of run %s: %s", run.id, why)
+        else:
+            context = built.context
+            interrupts = pending_interrupts(
+                state.tasks, context.interrupt_paths, built.graph.name or ""
+            )
+            if status == "success" and interrupts:
+                status = "interrupted"
     # ponytail: a `lost` attempt's tokens go unrecorded (no ownership left to write with);
     # per-call llm spans (phase 2) fix that.
     if release:
@@ -120,6 +170,7 @@ async def _settle(
         error=None if error is None else error["message"],
         usage=_usage(run, built),
         catalog_hashes={} if built is None else built.catalog_hashes,
+        interrupts=interrupts,
     ):
         await writer.close(status, error)
 
@@ -141,6 +192,8 @@ async def execute(run: ClaimedRun, reason: Callable[[], str | None]) -> None:
             built = await _build(run, forward)
         except (SecretDecryptError, BuildError) as exc:
             status, error = "error", {"error": type(exc).__name__, "message": str(exc)}
+            shown = str(exc) if isinstance(exc, BuildError) else type(exc).__name__
+            logger.warning("run %s could not be built: %s", run.id, shown)
         else:
             elapsed = (datetime.now(UTC) - run.started_at).total_seconds()
             async with asyncio.timeout(get_settings().run_timeout_seconds - elapsed) as deadline:
@@ -161,8 +214,9 @@ async def execute(run: ClaimedRun, reason: Callable[[], str | None]) -> None:
             logger.warning("run %s failed\n%s", run.id, trace)
             status, error = "error", {"error": type(exc).__name__, "message": message}
     finally:
-        # ponytail: a second cancel during settling detaches it (it still completes); stop()
-        # does not wait for such a detached settle.
+        # ponytail: a second cancel makes execute stop waiting for the shielded settle, which
+        # still runs to completion on its own; stop() can return before it (now including a
+        # graph-state read). Track settles in the worker if shutdown must wait for them.
         await asyncio.shield(_settle(run, built, writer, status, error, release))
 
 

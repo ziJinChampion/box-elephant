@@ -3,9 +3,10 @@
 import dataclasses
 import json
 import logging
+import math
 import re
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,20 +39,35 @@ def stream_key(run_id: uuid.UUID) -> str:
     return f"be:run:{run_id}:events"
 
 
-def jsonable(obj: Any) -> Any:
+def jsonable(
+    obj: Any,
+    *,
+    interrupt_paths: Mapping[str, list[str]] | None = None,
+    root: str | None = None,
+) -> Any:
+    """JSON- and JSONB-safe. With `interrupt_paths` and `root`, an `Interrupt` also carries
+    the agent path it was raised from (`[root]` when unknown)."""
+
+    def rec(o: Any) -> Any:
+        return jsonable(o, interrupt_paths=interrupt_paths, root=root)
+
     if isinstance(obj, BaseModel):
-        return obj.model_dump(mode="json")
+        return obj.model_dump(mode="json")  # NaN and infinities already become None
     if isinstance(obj, Interrupt):
-        out = {"id": obj.id, "value": jsonable(obj.value)}
+        out = {"id": obj.id, "value": rec(obj.value)}
         if obj.response_schema:
-            out["response_schema"] = jsonable(obj.response_schema)
+            out["response_schema"] = rec(obj.response_schema)
+        if interrupt_paths is not None and root is not None:
+            out["agent_path"] = list(interrupt_paths.get(obj.id, [root]))
         return out
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return {f.name: jsonable(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
+        return {f.name: rec(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
     if isinstance(obj, dict):
-        return {str(k): jsonable(v) for k, v in obj.items()}
+        return {str(k): rec(v) for k, v in obj.items()}
     if isinstance(obj, list | tuple | set | frozenset):
-        return [jsonable(v) for v in obj]
+        return [rec(v) for v in obj]
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
     if obj is None or isinstance(obj, str | int | float | bool):
         return obj
     return str(obj)
@@ -72,8 +88,16 @@ class EventWriter:
             self._logged = True
             logger.warning("run event stream write failed: %s", type(exc).__name__)
 
-    async def write(self, event: str, data: Any) -> None:
-        payload = json.dumps(jsonable(data), ensure_ascii=False, separators=(",", ":"))
+    async def write(
+        self,
+        event: str,
+        data: Any,
+        *,
+        interrupt_paths: Mapping[str, list[str]] | None = None,
+        root: str | None = None,
+    ) -> None:
+        out = jsonable(data, interrupt_paths=interrupt_paths, root=root)
+        payload = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
         if len(payload.encode()) > MAX_EVENT_BYTES:
             logger.warning("dropping oversized %s event for run %s", event, self._run_id)
             return

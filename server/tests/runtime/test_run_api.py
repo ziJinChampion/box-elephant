@@ -1,4 +1,5 @@
 import asyncio
+import importlib.metadata
 import json
 import time
 import uuid
@@ -119,7 +120,7 @@ async def test_info(app, db):
     resp = await env.c.get("/api/lg/info")
     assert resp.status_code == 200
     assert resp.json() == {
-        "version": "0.1.0",
+        "version": importlib.metadata.version("box-elephant"),
         "flags": {"assistants": True, "crons": False, "langsmith": False},
     }
 
@@ -355,7 +356,6 @@ async def test_input_validation(app, db, input_):
 @pytest.mark.parametrize(
     ("extra", "needle"),
     [
-        ({"command": {"resume": "x"}}, "command"),
         ({"checkpoint_id": "abc"}, "checkpoint_id"),
         ({"checkpoint": {"checkpoint_id": "abc"}}, "checkpoint"),
         ({"interrupt_before": ["model"]}, "interrupt_before"),
@@ -370,7 +370,6 @@ async def test_input_validation(app, db, input_):
         ({"config": {"configurable": {"agent_version": 0}}}, "agent_version"),
         ({"config": {"configurable": {"agent_version": True}}}, "agent_version"),
         ({"config": {"configurable": {"agent_version": 2**31}}}, "agent_version"),
-        ({"command": {}}, "command"),
         ({"stream_mode": "events"}, "events"),
         ({"stream_mode": ["values", "debug"]}, "debug"),
         ({"multitask_strategy": "rollback"}, "rollback"),
