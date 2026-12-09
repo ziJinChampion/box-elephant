@@ -255,6 +255,18 @@ async def test_test_endpoint_closes_built_clients(app, db, monkeypatch):
     assert all(chat.root_async_client._client.is_closed for chat in built)
 
 
+async def test_close_chat_model_closes_anthropic_client(unit_env):
+    def build() -> Any:
+        return PROVIDER_BUILDERS["anthropic"](ProviderConfig("anthropic", None, SECRET), "m", {})
+
+    used, untouched = build(), build()
+    client = used._async_client  # built on first use, like a real call does
+    await service.close_chat_model(used)
+    await service.close_chat_model(untouched)
+    assert client._client.is_closed
+    assert "_async_client" not in vars(untouched)  # closing must not build a client
+
+
 class _PoolProbe(BaseChatModel):
     """Records how many pooled DB connections are checked out while the model is called."""
 

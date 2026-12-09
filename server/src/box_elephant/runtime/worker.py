@@ -7,6 +7,8 @@ import logging
 import os
 import secrets
 import socket
+import time
+import traceback
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -155,6 +157,8 @@ async def execute(run: ClaimedRun, reason: Callable[[], str | None]) -> None:
         else:
             secrets_ = built.context.secrets if built is not None else list(forward.values())
             message = redact(f"{type(exc).__name__}: {exc}", *secrets_)[:ERROR_MAX]
+            trace = redact("".join(traceback.format_exception(exc)), *secrets_)
+            logger.warning("run %s failed\n%s", run.id, trace)
             status, error = "error", {"error": type(exc).__name__, "message": message}
     finally:
         # ponytail: a second cancel during settling detaches it (it still completes); stop()
@@ -166,7 +170,9 @@ class Worker:
     def __init__(self) -> None:
         self.worker_id = f"{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(4)}"
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
-        self._reasons: dict[uuid.UUID, str] = {}
+        # Keyed by task, not run id: a re-claimed run has a new task next to the fenced one.
+        self._attempts: dict[asyncio.Task[None], int] = {}
+        self._reasons: dict[asyncio.Task[None], str] = {}
         self._loops: list[asyncio.Task[None]] = []
         self._slot = asyncio.Event()
         self._stopped = asyncio.Event()
@@ -190,30 +196,37 @@ class Worker:
         for t in self._loops:
             t.cancel()
         await asyncio.gather(*self._loops, return_exceptions=True)
-        for run_id in list(self._tasks):
-            self._cancel(run_id, "shutdown")
+        for task in list(self._tasks.values()):
+            self._cancel(task, "shutdown")
         await asyncio.gather(*self._tasks.values(), return_exceptions=True)
 
-    def _cancel(self, run_id: uuid.UUID, why: str) -> None:
-        task = self._tasks.get(run_id)
-        if task is None or run_id in self._reasons:
+    def _cancel(self, task: asyncio.Task[None], why: str) -> None:
+        if task in self._reasons:
             return  # the first reason wins
-        self._reasons[run_id] = why
+        self._reasons[task] = why
         task.cancel()
 
     def _start(self, run: ClaimedRun) -> None:
+        old = self._tasks.get(run.id)
+        if old is not None:  # our own earlier attempt went stale and was swept; it is fenced
+            self._cancel(old, "lost")
         task = asyncio.create_task(self._execute(run))
         self._tasks[run.id] = task
-        task.add_done_callback(lambda _: self._done(run.id))
+        self._attempts[task] = run.attempts
+        task.add_done_callback(lambda t: self._done(run.id, t))
 
-    def _done(self, run_id: uuid.UUID) -> None:
-        self._tasks.pop(run_id, None)
-        self._reasons.pop(run_id, None)
+    def _done(self, run_id: uuid.UUID, task: asyncio.Task[None]) -> None:
+        if self._tasks.get(run_id) is task:
+            del self._tasks[run_id]
+        self._attempts.pop(task, None)
+        self._reasons.pop(task, None)
         self._slot.set()
 
     async def _execute(self, run: ClaimedRun) -> None:
+        task = asyncio.current_task()
+        assert task is not None
         try:
-            await execute(run, lambda: self._reasons.get(run.id))
+            await execute(run, lambda: self._reasons.get(task))
         except Exception:
             logger.exception("run %s could not be settled", run.id)
 
@@ -239,19 +252,29 @@ class Worker:
                 await asyncio.sleep(settings.poll_interval_seconds)
 
     async def _heartbeat(self) -> None:
+        last_ok = time.monotonic()
         while True:
-            await asyncio.sleep(get_settings().heartbeat_interval_seconds)
-            local = list(self._tasks)  # taken before the query: later claims are not judged
+            settings = get_settings()
+            await asyncio.sleep(settings.heartbeat_interval_seconds)
+            local = list(self._tasks.items())  # taken before the query: later claims not judged
             try:
-                owned = await queue.heartbeat(self.worker_id, local)
+                owned = await queue.heartbeat(
+                    self.worker_id, [(run_id, self._attempts[t]) for run_id, t in local]
+                )
             except Exception:
                 logger.exception("heartbeat failed")
+                # Stop before a sweep can hand our runs to another worker.
+                margin = settings.heartbeat_timeout_seconds - settings.heartbeat_interval_seconds
+                if time.monotonic() - last_ok > margin:
+                    for task in list(self._tasks.values()):
+                        self._cancel(task, "lost")
                 continue
-            for run_id in local:
+            last_ok = time.monotonic()
+            for run_id, task in local:
                 if run_id not in owned:
-                    self._cancel(run_id, "lost")
+                    self._cancel(task, "lost")
                 elif owned[run_id]:
-                    self._cancel(run_id, "cancel")
+                    self._cancel(task, "cancel")
 
     async def _listen(self) -> None:
         while True:
@@ -266,7 +289,8 @@ class Worker:
                                 run_id = uuid.UUID(msg["data"].decode())
                             except ValueError:
                                 continue
-                            self._cancel(run_id, "cancel")
+                            if (task := self._tasks.get(run_id)) is not None:
+                                self._cancel(task, "cancel")
             except (RedisError, OSError):
                 await asyncio.sleep(poll)
 
@@ -277,5 +301,7 @@ class Worker:
                 for run_id, status in await queue.sweep():
                     if status == "error":
                         await write_end(run_id, "error", _LOST)
+                    elif status == "cancelled":
+                        await write_end(run_id, "cancelled")
             except Exception:
                 logger.exception("sweeping lost runs failed")

@@ -48,3 +48,7 @@ def test_settings_errors_are_not_reported_as_decrypt_errors(
     get_settings.cache_clear()
     with pytest.raises(ValidationError):
         decrypt_secret("v1:garbage")
+
+
+def test_redact_replaces_longer_secret_first() -> None:
+    assert redact("xabcdefx", "abc", "abcdef") == "x***x"

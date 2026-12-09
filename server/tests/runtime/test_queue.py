@@ -161,7 +161,7 @@ async def test_heartbeat_reports_cancel_flag_and_only_own_runs(app, db):
     mine, theirs = await queue.claim("w1"), await queue.claim("w2")
     assert mine is not None and theirs is not None
     await queue.request_cancel(db, scope, mine.thread_id, mine.id)
-    both = [mine.id, theirs.id]
+    both = [(mine.id, 1), (theirs.id, 1)]
     assert await queue.heartbeat("w1", both) == {mine.id: True}
     assert await queue.heartbeat("w2", both) == {theirs.id: False}
     assert await queue.heartbeat("nobody", both) == {}
@@ -175,7 +175,7 @@ async def test_heartbeat_skips_owned_runs_not_listed(app, db):
     assert run is not None
     await _make_stale(run.id)
     before = (await _run(db, run.id)).heartbeat_at
-    assert await queue.heartbeat("w1", [uuid.uuid4()]) == {}
+    assert await queue.heartbeat("w1", [(uuid.uuid4(), 1)]) == {}
     assert (await _run(db, run.id)).heartbeat_at == before
     assert await queue.sweep() == [(run.id, "pending")]
 
@@ -269,6 +269,38 @@ async def test_sweep_fails_run_after_max_attempts(app, db):
     assert (await _thread(db, thread.id)).status == "error"
 
 
+async def test_reclaimed_run_fences_the_earlier_attempt(app, db):
+    _, scope, agent_id = await _setup(app, db)
+    _, run = await _new_run(db, scope, agent_id)
+    first = await queue.claim("w")
+    assert first is not None
+    await _make_stale(run.id)
+    assert await queue.sweep() == [(run.id, "pending")]
+    second = await queue.claim("w")  # the same worker takes its own stale run again
+    assert second is not None and second.attempts == 2
+    assert await queue.heartbeat("w", [(run.id, first.attempts)]) == {}
+    done = {"error": None, "usage": {}, "catalog_hashes": {}}
+    assert await queue.finish(first, "error", **done) is False
+    assert await queue.release(first, usage={}) is False
+    assert await queue.finish(second, "success", **done) is True
+    row = await _run(db, run.id)
+    assert row.status == "success" and row.attempts == 2
+
+
+async def test_sweep_cancels_stale_run_with_cancel_requested(app, db):
+    _, scope, agent_id = await _setup(app, db)
+    thread, run = await _new_run(db, scope, agent_id, context={"k": "v"})
+    assert await queue.claim("w") is not None
+    await queue.request_cancel(db, scope, thread.id, run.id)
+    await _make_stale(run.id)
+    assert await queue.sweep() == [(run.id, "cancelled")]
+    row = await _run(db, run.id)
+    assert row.status == "cancelled" and row.finished_at is not None
+    assert row.context_enc is None and row.worker_id is None
+    assert (await _thread(db, thread.id)).status == "idle"
+    assert await queue.claim("w2") is None
+
+
 async def test_cancel_pending_run(app, db):
     _, scope, agent_id = await _setup(app, db)
     thread, run = await _new_run(db, scope, agent_id, context={"k": "v"})
@@ -332,6 +364,22 @@ async def test_get_run_from_other_project_is_not_found(app, db):
 
 def test_checkpoint_dsn():
     assert checkpoint_dsn("postgresql+asyncpg://u:p@h:5432/d") == "postgresql://u:p@h:5432/d"
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("ssl=require", "sslmode=require"),
+        ("ssl=true", "sslmode=require"),
+        ("ssl=false", "sslmode=disable"),
+        ("ssl=verify-full&sslrootcert=/ca.pem", "sslmode=verify-full&sslrootcert=%2Fca.pem"),
+        ("prepared_statement_cache_size=0&application_name=be", "application_name=be"),
+        ("command_timeout=5", ""),
+    ],
+)
+def test_checkpoint_dsn_maps_asyncpg_query_params(query, expected):
+    dsn = checkpoint_dsn(f"postgresql+asyncpg://u:p@h/d?{query}")
+    assert dsn == "postgresql://u:p@h/d" + (f"?{expected}" if expected else "")
 
 
 class _State(TypedDict):

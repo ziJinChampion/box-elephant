@@ -2,7 +2,8 @@
 carries cancel notices, so losing it degrades to polling.
 
 The worker-side functions below are the only data access without a `Scope`. Every worker
-write is conditioned on `worker_id = me AND status = 'running'`.
+write is conditioned on `worker_id = me AND status = 'running' AND attempts = mine`: the
+attempt number fences an earlier attempt of the same worker after a sweep and re-claim.
 
 Lock order is always thread row, then run rows.
 """
@@ -16,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from redis.exceptions import RedisError
-from sqlalchemy import ColumnElement, and_, case, exists, func, select, text, update
+from sqlalchemy import ColumnElement, and_, case, exists, func, select, text, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
@@ -97,7 +98,12 @@ async def _settle_thread(
 
 
 def _owned(run: "ClaimedRun") -> ColumnElement[bool]:
-    return and_(Run.id == run.id, Run.worker_id == run.worker_id, Run.status == "running")
+    return and_(
+        Run.id == run.id,
+        Run.worker_id == run.worker_id,
+        Run.status == "running",
+        Run.attempts == run.attempts,
+    )
 
 
 async def wake() -> None:
@@ -289,15 +295,19 @@ async def claim(worker_id: str) -> ClaimedRun | None:
     return None if row is None else ClaimedRun(**row)
 
 
-async def heartbeat(worker_id: str, run_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, bool]:
-    """Refreshes only `run_ids` (the runs the worker still executes): a run whose task died
-    without settling must go stale and be swept, not be kept alive forever."""
-    if not run_ids:
+async def heartbeat(worker_id: str, runs: Sequence[tuple[uuid.UUID, int]]) -> dict[uuid.UUID, bool]:
+    """Refreshes only `runs`, (run id, attempt) pairs the worker still executes: a run whose
+    task died without settling must go stale and be swept, not be kept alive forever."""
+    if not runs:
         return {}
     async with get_engine().begin() as conn:
         rows = await conn.execute(
             update(Run)
-            .where(Run.worker_id == worker_id, Run.status == "running", Run.id.in_(run_ids))
+            .where(
+                Run.worker_id == worker_id,
+                Run.status == "running",
+                tuple_(Run.id, Run.attempts).in_(runs),
+            )
             .values(heartbeat_at=func.now())
             .returning(Run.id, Run.cancel_requested)
         )
@@ -364,21 +374,29 @@ async def sweep() -> list[tuple[uuid.UUID, str]]:
     for run_id, thread_id in candidates:
         async with engine.begin() as conn:
             await _lock_thread(conn, thread_id)
-            failed = await conn.execute(
-                update(Run)
-                .where(Run.id == run_id, stale, Run.attempts >= settings.run_max_attempts)
-                .values(
-                    status="error",
-                    error=_LOST_ERROR,
-                    finished_at=func.now(),
-                    context_enc=None,
-                    worker_id=None,
+            ended = None
+            for status, condition, error in (
+                ("cancelled", Run.cancel_requested, None),
+                ("error", Run.attempts >= settings.run_max_attempts, _LOST_ERROR),
+            ):
+                result = await conn.execute(
+                    update(Run)
+                    .where(Run.id == run_id, stale, condition)
+                    .values(
+                        status=status,
+                        error=error,
+                        finished_at=func.now(),
+                        context_enc=None,
+                        worker_id=None,
+                    )
+                    .returning(Run.id)
                 )
-                .returning(Run.id)
-            )
-            if failed.first() is not None:
-                await _settle_thread(conn, thread_id, "error")
-                swept.append((run_id, "error"))
+                if result.first() is not None:
+                    ended = status
+                    break
+            if ended is not None:
+                await _settle_thread(conn, thread_id, ended)
+                swept.append((run_id, ended))
                 continue
             requeued = await conn.execute(
                 update(Run)

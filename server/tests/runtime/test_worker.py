@@ -540,6 +540,106 @@ async def test_zombie_worker_cannot_overwrite(app, db, monkeypatch, mcp_server):
     assert [name for name, _ in await _all_events(run.id)].count("end") == 1
 
 
+def _spy_execute(monkeypatch) -> list[tuple[int, str | None]]:
+    """Records (attempt, cancel reason) for each execution the worker finishes."""
+    ended: list[tuple[int, str | None]] = []
+    real = worker_mod.execute
+
+    async def spy(run: Any, reason: Any) -> None:
+        try:
+            await real(run, reason)
+        finally:
+            ended.append((run.attempts, reason()))
+
+    monkeypatch.setattr(worker_mod, "execute", spy)
+    return ended
+
+
+async def test_same_worker_reclaiming_its_stale_run_fences_the_old_attempt(
+    app, db, monkeypatch, mcp_server
+):
+    env = await _env(app, db, monkeypatch, echo_calls(SLOW))
+    gate = Gate(times=1)
+    gate.install(monkeypatch)
+    agent_id = await _agent(env, mcp_servers=[{"server": await _mcp(env, mcp_server)}])
+    ended = _spy_execute(monkeypatch)
+    real = queue.heartbeat
+
+    async def heartbeat(worker_id: str, runs: list[tuple[uuid.UUID, int]]) -> dict:
+        # The first attempt's heartbeats "succeed" without reaching the DB, so it goes stale
+        # while its task lives on.
+        owned = await real(worker_id, [(r, a) for r, a in runs if a != 1])
+        return {**{r: False for r, a in runs if a == 1}, **owned}
+
+    monkeypatch.setattr(queue, "heartbeat", heartbeat)
+    run = await _new_run(db, env, agent_id)
+    async with Running():
+        row = await wait_for_status(db, run.id, "success")
+
+        async def both_ended() -> bool:
+            return len(ended) == 2
+
+        await _until(both_ended, 5)
+    assert row.attempts == 2
+    assert sorted(ended, key=lambda e: e[0]) == [(1, "lost"), (2, None)]
+    assert gate.calls[SLOW] == 2
+    assert [name for name, _ in await _all_events(run.id)].count("end") == 1
+
+
+async def test_failing_heartbeats_cancel_local_runs_as_lost(app, db, monkeypatch, mcp_server):
+    monkeypatch.setenv("BE_SWEEP_INTERVAL_SECONDS", "60")  # nothing re-claims the run
+    get_settings.cache_clear()
+    ended = _spy_execute(monkeypatch)
+    async with Running():
+        _, run, _ = await _blocked_run(app, db, monkeypatch, mcp_server)
+
+        async def down(*args: Any) -> dict:
+            raise OSError("database unreachable")
+
+        monkeypatch.setattr(queue, "heartbeat", down)
+
+        async def cancelled() -> bool:
+            return bool(ended)
+
+        await _until(cancelled, 1.5)  # heartbeat timeout is 1 s
+    assert ended == [(1, "lost")]
+    assert (await wait_for_status(db, run.id, "running")).worker_id is not None  # untouched
+
+
+async def test_failed_run_is_logged_redacted(app, db, monkeypatch, worker, caplog):
+    env = await _env(app, db, monkeypatch)
+    env.models["main"] = RaisingChatModel(RuntimeError(f"bad key {SECRET}"))
+    with caplog.at_level("WARNING", logger="box_elephant.runtime.worker"):
+        run = await _new_run(db, env, await _agent(env))
+        await wait_for_status(db, run.id, "error")
+    failed = [r for r in caplog.records if str(run.id) in r.getMessage()]
+    assert len(failed) == 1 and failed[0].levelname == "WARNING"
+    text_ = failed[0].getMessage()
+    assert "RuntimeError" in text_ and "Traceback" in text_
+    assert SECRET not in caplog.text and failed[0].exc_info is None
+
+
+async def test_swept_cancel_requested_run_ends_cancelled(app, db, monkeypatch, mcp_server):
+    env = await _env(app, db, monkeypatch, echo_calls(SLOW))
+    gate = Gate(times=1)
+    gate.install(monkeypatch)
+    agent_id = await _agent(env, mcp_servers=[{"server": await _mcp(env, mcp_server)}])
+    run = await _new_run(db, env, agent_id)
+    first = await queue.claim("dead-worker")
+    assert first is not None
+    zombie = asyncio.create_task(execute(first, lambda: None))
+    await asyncio.wait_for(gate.entered.wait(), 10)
+    monkeypatch.setattr(get_redis(), "publish", lambda *a: asyncio.sleep(0, 0))
+    await queue.request_cancel(db, env.scope, run.thread_id, run.id)
+    await _make_stale(run.id)
+    async with Running():
+        row = await wait_for_status(db, run.id, "cancelled")
+        assert (await _events(run.id))[-1][1]["status"] == "cancelled"
+    assert row.attempts == 1 and gate.calls[SLOW] == 1
+    gate.release.set()
+    await asyncio.wait_for(zombie, 10)
+
+
 async def test_graceful_stop_releases_runs(app, db, monkeypatch, mcp_server):
     env = await _env(app, db, monkeypatch, echo_calls(SLOW))
     gate = Gate(times=1)

@@ -38,7 +38,8 @@ def decrypt_secret(token: str) -> str:
 
 
 def redact(text: str, *secrets: str) -> str:
-    for secret in secrets:
+    # Longest first: a secret that contains a shorter one must not leak its remainder.
+    for secret in sorted(secrets, key=len, reverse=True):
         if secret:
             text = text.replace(secret, "***")
     return text

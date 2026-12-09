@@ -290,14 +290,17 @@ async def get_chat_model(
 
 
 async def _close_one(m: object) -> None:
-    client = getattr(m, "root_async_client", None)
-    if client is not None:
-        await client.close()
+    # openai: root_async_client. anthropic: the `_async_client` cached_property, read from
+    # vars() so a client that was never built is not built just to be closed.
+    for client in (getattr(m, "root_async_client", None), vars(m).get("_async_client")):
+        if client is not None:
+            await client.close()
 
 
 async def close_chat_model(chat: ChatModel) -> None:
-    # Closes the per-build HTTP clients (the guarded one for openai_compatible). langchain-openai
-    # never shares async clients between models, so this cannot close someone else's.
+    # Closes the per-build HTTP clients (the guarded one for openai_compatible). Neither
+    # langchain-openai nor langchain-anthropic shares async clients between models, so this
+    # cannot close someone else's.
     models = [chat.runnable, *chat.fallbacks] if isinstance(chat, RunnableWithFallbacks) else [chat]
     for m in models:
         await _close_one(m)

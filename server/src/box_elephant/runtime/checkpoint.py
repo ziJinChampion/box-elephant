@@ -12,9 +12,27 @@ _saver: AsyncPostgresSaver | None = None
 _lock = asyncio.Lock()
 
 
+# asyncpg connect options libpq does not know; psycopg rejects unknown URI parameters.
+_ASYNCPG_ONLY = {
+    "command_timeout",
+    "direct_tls",
+    "max_cacheable_statement_size",
+    "max_cached_statement_lifetime",
+    "prepared_statement_cache_size",
+    "statement_cache_size",
+    "timeout",
+}
+_SSL_MODES = {"true": "require", "false": "disable"}  # other asyncpg values are libpq modes
+
+
 def checkpoint_dsn(database_url: str) -> str:
     """SQLAlchemy URL ("postgresql+asyncpg://…") → libpq URL for psycopg."""
-    url = make_url(database_url).set(drivername="postgresql")
+    url = make_url(database_url)
+    query = {k: v for k, v in url.query.items() if k not in _ASYNCPG_ONLY}
+    if "ssl" in query:
+        ssl = str(query.pop("ssl"))
+        query.setdefault("sslmode", _SSL_MODES.get(ssl.lower(), ssl))
+    url = url.set(drivername="postgresql", query=query)
     return url.render_as_string(hide_password=False)
 
 
