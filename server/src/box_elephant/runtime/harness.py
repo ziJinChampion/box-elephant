@@ -4,7 +4,7 @@ import logging
 import traceback
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, cast
 
 from langchain.agents import create_agent
@@ -33,28 +33,12 @@ from box_elephant.crypto import redact
 from box_elephant.errors import Invalid, NotFound
 from box_elephant.gateway.service import ChatModel, close_chat_model, get_chat_model
 from box_elephant.mcp_servers import service as mcp_service
+from box_elephant.runtime.context import RunContext
 from box_elephant.runtime.tools import LoadedSkill, mcp_tools, skill_tools, skills_prompt
 from box_elephant.skills import service as skills_service
 from box_elephant.tenancy.scope import Scope
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class RunContext:
-    """Passed to the graph as its context; never checkpointed."""
-
-    scope: Scope
-    run_id: uuid.UUID
-    forward: Mapping[str, str]  # the run's context (plaintext)
-    usage: UsageMetadataCallbackHandler
-    usage_base: int  # tokens used by earlier attempts of this run
-    token_limit: int  # the top-level agent's max_tokens_per_run
-    secrets: list[str]  # model keys, MCP header values, forward values; for redaction
-    interrupt_paths: dict[str, list[str]] = field(default_factory=dict)  # used from M3b
-
-    def tokens_used(self) -> int:
-        return self.usage_base + sum(u["total_tokens"] for u in self.usage.usage_metadata.values())
 
 
 class BuildError(Exception):

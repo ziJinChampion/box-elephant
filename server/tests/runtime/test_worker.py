@@ -18,8 +18,9 @@ from box_elephant.runtime import events, harness, queue
 from box_elephant.runtime import tools as runtime_tools
 from box_elephant.runtime import worker as worker_mod
 from box_elephant.runtime.checkpoint import get_checkpointer
+from box_elephant.runtime.context import RunContext
 from box_elephant.runtime.events import read_events, stream_key
-from box_elephant.runtime.harness import BuiltAgent, RunContext
+from box_elephant.runtime.harness import BuiltAgent
 from box_elephant.runtime.models import Run, Thread
 from box_elephant.runtime.queue import RunSpec
 from box_elephant.runtime.worker import Worker, execute

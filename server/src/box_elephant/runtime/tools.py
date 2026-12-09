@@ -18,9 +18,9 @@ from box_elephant.db import get_sessionmaker
 from box_elephant.errors import NotFound
 from box_elephant.mcp_servers.models import McpServer
 from box_elephant.outbound import guarded_client
+from box_elephant.runtime.context import RunContext
 from box_elephant.settings import get_settings
 from box_elephant.skills import service as skills_service
-from box_elephant.tenancy.scope import Scope
 
 logger = logging.getLogger(__name__)
 
@@ -113,18 +113,17 @@ def skill_tools(skills: list[LoadedSkill]) -> list[BaseTool]:
         files = "\n".join(f"- {p}" for p in skill.reference_files)
         return f"{skill.instructions}\n\nReference files (read with `read_skill_file`):\n{files}"
 
-    # ToolRuntime[Any, Any]: the context type (harness.RunContext) would be a circular import,
-    # and an unresolvable annotation would stop the runtime from being injected.
     @tool
-    async def read_skill_file(skill: str, path: str, runtime: ToolRuntime[Any, Any]) -> str:
+    async def read_skill_file(skill: str, path: str, runtime: ToolRuntime[RunContext, Any]) -> str:
         """Read one of a skill's reference files."""
         loaded = by_name.get(skill)
         if loaded is None or path not in loaded.reference_files:
             return f"File not found: {path}"
-        scope: Scope = runtime.context.scope
         try:
             async with get_sessionmaker()() as db:
-                content = await skills_service.read_skill_file(db, scope, loaded.version_id, path)
+                content = await skills_service.read_skill_file(
+                    db, runtime.context.scope, loaded.version_id, path
+                )
         except NotFound:
             return f"File not found: {path}"
         try:
