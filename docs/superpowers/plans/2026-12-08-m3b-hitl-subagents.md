@@ -24,7 +24,7 @@
 4. **子图传 `checkpointer=True` 会失败**：两个并行调用落到同一个命名空间 `tools`，其中一个的状态被另一个覆盖。所以子图必须不传 checkpointer。
 5. 子图里的中断以 `GraphInterrupt` 异常的形式穿过我们的工具函数向上传播，`exc.args[0]` 是 `Interrupt` 序列；工具函数可以借此记下“这个中断 ID 来自哪条子 agent 路径”，再原样抛出。
 6. `per_call` 模式的中断值是 `{"type": "tool_approval", "tool_call_id", "name", "args", "description"}`，中断对象另带 `response_schema`（JSON Schema）。应答不符合 schema 时 LangGraph 抛 `ValidationError` 且不保存任何东西，中断仍待处理。
-7. `Command(resume={未知 id: …})` 在只剩一个待处理中断时会被当成那个中断的应答值，而不是报“未知 ID”。所以 ID 必须在入队前校验，worker 交给图之前还要按图的实际状态再过滤一次（见第 14 条）。
+7. **（合并前审查更正）** `Command(resume=dict)` 只有在字典的每个键都是 xxh3-128 十六进制摘要（即中断 ID 的形状）时，才被当成“中断 ID → 应答”的映射（langgraph 1.2.25 `pregel/_loop.py` 约 1062–1088 行）。键都是真实 ID 时，未知的或已被消费的 ID 只是匹配不上，剩下的中断照常再问一次，不会被错配；只有键不是这种形状的字典，才会被整个当成应答值交给唯一待处理的那个中断（`test_stale_id_is_not_handed_to_the_one_pending` 覆盖）。原先“未知 ID 会被当成唯一待处理中断的应答”的说法只对后一种情况成立。ID 仍须在入队前校验；worker 交给图之前按图的实际状态再过滤一次仍然正确且必要：它不依赖 LangGraph 对键形状的判断，应答都已被消费时还要据此改为接着跑或跳过（见第 14 条）。
 8. `interrupt_on={"ask_user": {"allowed_decisions": ["respond"]}}` 时，应答 `{"type": "respond", "message": "…"}` 直接成为该工具调用的结果，工具函数本身不执行。
 9. `edit` 应答的 schema 把工具名固定为原工具，参数按工具自己的 schema 校验；执行结果前会加一段“审阅者改过参数”的说明给模型。
 10. thread 上有待处理中断时送普通输入（不是 resume），LangGraph 丢弃挂起的任务，中断随之消失；M3a 的 `DanglingToolCallsMiddleware` 会把那个 tool call 补成错误结果。
@@ -33,8 +33,8 @@
 **修订时补充的实测**（M3a 合并后；父 agent 同一步并行委派同一子 agent 两次，子 agent 内有需审批的工具，父子都带 M3a 的 `ToolErrorMiddleware`，用内存 checkpointer，模型用仓库里的 `ScriptedChatModel`）：
 
 12. `ToolErrorMiddleware` 对 `GraphBubbleUp`（`GraphInterrupt` 的基类）原样抛出，子图的中断不会被它变成工具错误。`HumanInTheLoopMiddleware` 的文档要求它排在错误处理类 middleware **之前**，且排在它之前的 middleware 不能在 `wrap_tool_call` 里有副作用（恢复时会重跑到暂停点）。M3a 排在前面的四个 middleware 都不实现 `wrap_tool_call`，满足要求。
-13. 父图的 `aget_state(config)`（不带 `subgraphs`）的 `tasks[].interrupts` 已经包含子图里产生的中断；`state.next` 每个挂起的任务一个 `"tools"`。传给图的 `context` 对象按引用传到工具里，工具里对 `interrupt_paths` 的写入在图外可见。
-14. **只答一部分的恢复不会产生新的顶层 checkpoint**：父那一步没走完，应答只作为挂起写入保存，`state.metadata["be_run_id"]` 仍是上一个 run 的 ID。所以 M3a“`be_run_id` 等于本 run 即已开始”的判断对恢复 run 不成立；若按“还没开始”把整份 `resume` 重发，已消费的 ID 会按第 7 条被错配给剩下的那个中断。恢复 run 的起点必须改为“只发仍待处理的那部分”，不看 `be_run_id`（Task 2）。
+13. 父图的 `aget_state(config)`（不带 `subgraphs`）的 `tasks[].interrupts` 已经包含子图里产生的中断，且只列出所在任务还没跑完的中断（任务已有结果的不再出现）；`state.next` 每个挂起的任务一个 `"tools"`。传给图的 `context` 对象按引用传到工具里，工具里对 `interrupt_paths` 的写入在图外可见。
+14. **只答一部分的恢复不会产生新的顶层 checkpoint**：父那一步没走完，应答只作为挂起写入保存，`state.metadata["be_run_id"]` 仍是上一个 run 的 ID。所以 M3a“`be_run_id` 等于本 run 即已开始”的判断对恢复 run 不成立；若按“还没开始”把整份 `resume` 重发，已消费的 ID 按第 7 条只是匹配不上，不会被错配给剩下的中断（这里原先写的“会被错配”已在合并前审查中更正），但起点判断不能依赖 `be_run_id` 这一点不变。恢复 run 的起点改为“只发仍待处理的那部分”，不看 `be_run_id`（Task 2）。
 15. 对停在中断上的 thread 用新构造的图 `astream(None, config)`：挂起的任务各自重跑到暂停点并再次中断，中断 ID 不变，没有工具被执行，`interrupt_paths` 被重新填好。对已经跑完的 thread 发 `Command(resume={旧 id: …})` 不报错也不执行任何东西。
 16. 根命名空间的流里，每个中断各产生一条带 `__interrupt__` 的 `updates` 和 `values` 事件（不是合成一条）；子图命名空间里也各有一条。
 17. 用 `jsonschema.validate` 对照中断的 `response_schema`：`{"type": "approve"}` 通过；对工具审批答 `respond`、`edit` 换工具名、`edit` 参数类型不对、缺 `type` 都被拒绝。`create_agent(name=…)` 设的名字在 `graph.with_config(...)` 之后仍可从 `graph.name` 读到。
@@ -192,9 +192,10 @@ git commit -m "feat(runtime): tool approval and ask_user via per-call interrupts
 - Consumes: Task 1、M3a 的全部运行时接口。M3a 已经备好的部分不用再建：`threads.interrupts` 列（JSONB 数组）、`queue._SETTLED["interrupted"]`、`RunSpec.command`、`runs.kwargs` 的形状 `{"input": …, "command": …}`（普通输入的 run 里 `command` 键存在、值为 `None`）、`schemas.RunCreate.command`、`ThreadOut.interrupts`、`ThreadStateOut.next / tasks / interrupts`。
 - Produces（`threads.interrupts` 里每个元素的形状，也是对外的 `Interrupt` 对象）：
   ```python
-  {"id": str, "value": dict, "response_schema": dict, "task_id": str, "agent_path": list[str]}
+  {"id": str, "value": dict, "response_schema": dict, "task_id": str, "agent_path": list[str],
+   "agent_version": int}
   ```
-  `agent_path` 从顶层 agent 的名字开始，到发起中断的 agent 为止；本任务内恒为 `[<顶层 agent 名>]`，Task 3 填入子 agent 路径。
+  `agent_path` 从顶层 agent 的名字开始，到发起中断的 agent 为止；本任务内恒为 `[<顶层 agent 名>]`，Task 3 填入子 agent 路径。`agent_version` 是发起该中断的 run 所用的 agent 版本（合并前审查补入，见下面“恢复固定在暂停时的版本”）。
 - Produces（`events.py`，M3a 遗留“M3b 必须知道”第 2 条及暂缓项“`json.dumps` 遇 NaN”）：
   ```python
   def jsonable(obj: Any, *, interrupt_paths: Mapping[str, list[str]] | None = None, root: str | None = None) -> Any
@@ -213,11 +214,12 @@ git commit -m "feat(runtime): tool approval and ask_user via per-call interrupts
   - `validate_resume`（第一个参数是 `thread.interrupts`；违反时抛 `Invalid`，`detail` 如括号内）：`resume` 必须是非空对象（`resume must be an object keyed by interrupt id`）；每个键都在待处理中断的 ID 里（`unknown interrupt id: <id>`）；每个值用 `jsonschema.validate` 对照该中断的 `response_schema`（`invalid decision for interrupt <id>: <校验信息的第一行，截断到 200 个字符>`）。返回校验过的映射。只答一部分是允许的。
   - `create_run` 增加的规则（在锁住 thread、数完 `ACTIVE` 的 run 之后，现有的“绑定了别的 agent”检查之后）：
     - `spec.command` 非空（恢复）：thread 上有 `ACTIVE` 的 run → `Conflict("thread is busy")`，不论 `multitask_strategy`；`thread.status != "interrupted"` → `Conflict("thread is not interrupted")`；然后 `validate_resume(thread.interrupts, spec.command["resume"])`。存入 `kwargs` 的是 `{"input": None, "command": {"resume": <校验过的映射>}}`。
+    - **恢复固定在暂停时的版本**（合并前审查补入，安全相关）：恢复 run 的 agent 版本取 `threads.interrupts` 里记录的 `agent_version`，不取 agent 的当前版本；请求里显式给了别的版本 → `Conflict("thread is interrupted at agent version <N>")`，不建 run。否则审阅者拒绝了某个工具之后，有人发布了不再拦截该工具的新版本，恢复 run 落到新版本上，`HumanInTheLoopMiddleware` 恢复时发现该工具已不受控就会直接执行它（`human_in_the_loop.py` 约 742 行；新版本完全没有审批规则时连这个 middleware 都没有）。这条检查放在 thread 锁内，与其余恢复检查一致；路由层对没给版本的恢复请求传 `agent_version=None`。版本记在每个中断上，而不是取“最近一个 run 的版本”：在更新版本上构图失败的普通 run 不碰 `threads.interrupts`，这时最近一个 run 的版本就不是暂停时的版本。子 agent 的版本在发布时固定，构图时遇到未固定的子 agent 直接 `BuildError("subagent version not pinned: <id>")`，不回落到子 agent 的当前版本，否则同样会绕开这条约束。
     - `spec.command` 为空（普通输入）：thread 即使处于 `interrupted` 也照常接受。这次 run 会放弃待处理的中断。
     - `RunSpec.command` 上的注释 `None until M3b` 改成说明它的形状。
   - `_settle_thread`（`finish`、`request_cancel` 取消排队中的 run、`sweep` 判死三处共用）的判定改为三段：还有 `ACTIVE` 的 run → `busy`；否则 `jsonb_array_length(threads.interrupts) > 0` → `interrupted`；否则按 `_SETTLED[run_status]`。规则放在这里而不是 `finish` 里，是因为排队中被取消的恢复 run、被清扫判死的恢复 run 也必须让 thread 留在 `interrupted`。
   - `finish` 的 `interrupts`（M3a 遗留“M3b 必须知道”第 3 条）：`None` 表示不动 `threads.interrupts`；给出列表则整体覆盖。**写入顺序固定为**：锁 thread → 以 `_owned(run)` 为条件更新 run 行 → 没有命中就直接返回 `False`，此时 `threads.interrupts` 和 thread 状态都不得被碰 → 命中后才写 `threads.interrupts` → 最后 `_settle_thread`。全部在同一个事务里。
-  - 覆盖时保留已知的 `agent_path`：同一个 ID 若已在旧列表里，新条目沿用旧条目的 `agent_path`。一个中断的发起路径不会变；而一次尝试若在挂起的子 agent 调用重跑到暂停点之前就被取消或超时，进程内的 `interrupt_paths` 里还没有它，不能让默认值 `[<顶层 agent 名>]` 盖掉正确的路径。
+  - 覆盖时保留已知的 `agent_path` 和 `agent_version`：同一个 ID 若已在旧列表里，新条目沿用旧条目的这两个值；新 ID 的 `agent_version` 取本 run 的版本。一个中断的发起路径不会变；而一次尝试若在挂起的子 agent 调用重跑到暂停点之前就被取消或超时，进程内的 `interrupt_paths` 里还没有它，不能让默认值 `[<顶层 agent 名>]` 盖掉正确的路径。
   - `release`（优雅停机）、`heartbeat`、`sweep` 都不写 `threads.interrupts`。`heartbeat` 的签名（`(run_id, attempt)` 对）不变，worker 侧不需要为恢复 run 做任何特殊处理。
 - Produces（`worker.py`）：
   ```python
@@ -452,7 +454,7 @@ git commit -m "test(runtime): HITL and subagent flows through langgraph-sdk; doc
 | 用途 | 入口 |
 |---|---|
 | 对话与流式 | `/api/lg` 下的运行 API；现成的 `useStream` 可直接用，API key 放 `X-Api-Key`，或走 cookie 加 `X-Project-Id` |
-| 待审批项 | `GET /api/lg/threads/{id}/state` 的 `interrupts`；`value.name == "ask_user"` 是提问，`value.name` 以 `agent__` 开头是委派审批，其余是工具审批；`agent_path` 显示“谁在请求”；`response_schema` 决定可选的应答 |
+| 待审批项 | `GET /api/lg/threads/{id}/state` 的 `interrupts`；`value.name == "ask_user"` 是提问，`value.name` 以 `agent__` 开头是委派审批，其余是工具审批；`agent_path` 显示“谁在请求”；`response_schema` 决定可选的应答；`agent_version` 是恢复将使用的版本（恢复时显式要别的版本 → 409） |
 | 作答 | `POST /api/lg/threads/{id}/runs/stream`，`command.resume` |
 | 子 agent 的输出 | `stream_subgraphs: true`，事件名 `messages|tools:<id>`，元数据 `lc_agent_name` |
 | run 列表 | `GET /api/v1/runs`（状态、起止时间、`usage`、`error`） |
@@ -529,7 +531,7 @@ Gateway：
 2. **可以只答一部分中断。** 已作答的那些各自继续，run 带着剩下的再次进入 `interrupted`。父 agent 的那一步仍然要等它发起的全部调用都有结果才往下走。
 3. **在 `interrupted` 的 thread 上发普通消息是允许的**，含义是放弃待处理项；被放弃的工具调用在历史里记为未完成。这与 LangGraph Server 的行为一致，也避免了“排在后面的普通 run 与恢复 run 互相等待”的死锁。
 4. **恢复请求只接受“中断 ID → 应答”的对象**，不接受 LangGraph Server 也支持的裸值形式。应答在入队前用中断自带的 JSON Schema 校验，不合格直接 422。库文档提示：一批应答里有一个不合格时，其余的工具可能已经执行却仍显示待处理；事前校验把这个风险挡在门外。
-5. **`agent_path` 是平台加在中断对象上的字段**，LangGraph Server 的中断没有它。它与 `id`、`value` 平级，不认识它的客户端会忽略。子图命名空间里的流事件不带这个字段，只有根级事件和 thread 状态里有。
+5. **`agent_path`、`agent_version` 是平台加在中断对象上的字段**，LangGraph Server 的中断没有它们。它与 `id`、`value` 平级，不认识它的客户端会忽略。子图命名空间里的流事件不带这个字段，只有根级事件和 thread 状态里有。
 6. **工具审批允许批准、改参数、拒绝；`ask_user` 只允许作答；委派审批与工具审批相同**（改参数即改写任务描述）。
 7. **新增配置项 `subagents[].require_approval`**（默认 false）：6.4 提到可以对委派动作本身配置审批，但 6.1 的配置结构里没有对应字段。
 8. **限额在子 agent 树里的含义**：`max_steps` 各 agent 各算各的（每次委派重新计数）；`max_tokens_per_run` 只取顶层 agent 的，整棵树共用。
@@ -549,4 +551,5 @@ Gateway：
 - 一个放弃了待处理中断的普通 run，如果已经开始执行、随后反复丢失 worker 直到被清扫判死，`threads.interrupts` 里会留下图里已经不存在的中断，thread 显示 `interrupted`。对它们作答的恢复 run 什么都不执行、以 `success` 结束，并把列表纠正过来（取舍 12）。
 - 恢复 run 在父那一步走完之前被重试时，不补发 `values` 快照（那时还没有属于它的顶层 checkpoint 可供识别）；客户端重连后从后续事件或 thread 状态拿到最新值。
 - 中断没有超时：一直没人作答的 thread 永远停在 `interrupted`。通知（邮件、IM、webhook）第一阶段不做。
+- 在 `interrupted` 的 thread 上发普通输入、但它要用的更新版本构图失败时，这个 run 以 `error` 结束且不碰 `threads.interrupts`，旧的中断原样保留，thread 仍是 `interrupted`；之后对它们的恢复照常在暂停时的版本上运行（`test_failed_build_on_newer_version_keeps_paused_version`）。
 - 待处理中断的 `value` 里有工具参数的明文，存在 `threads.interrupts` 里且不加密。工具参数是模型生成的，不含转发凭据。

@@ -53,8 +53,8 @@ idempotent.
 A run pauses when the agent calls an MCP tool matching one of the mount's `require_approval`
 patterns, calls `ask_user` (enabled by `ask_user: true`), or delegates to a subagent mounted with
 `require_approval: true`. The run then ends `interrupted`; the pending items are under
-`interrupts` in `GET /api/lg/threads/{id}/state`, each with `id`, `value`, `response_schema` and
-`agent_path` (the agents from the top-level one down to the one asking).
+`interrupts` in `GET /api/lg/threads/{id}/state`, each with `id`, `value`, `response_schema`,
+`agent_path` (the agents from the top-level one down to the one asking) and `agent_version`.
 
 To resume, start a new run whose `command.resume` maps interrupt IDs to answers:
 
@@ -70,7 +70,13 @@ To resume, start a new run whose `command.resume` maps interrupt IDs to answers:
 `respond` answers `ask_user`; the other three answer approvals. You may answer only some of the
 items; the run then ends `interrupted` again with the rest.
 
+- `require_approval` patterns are fnmatch patterns, case-sensitive, matched against the MCP
+  server's raw tool name (`echo`, not `mcp__srv__echo`).
 - A resume run must send `context` again.
+- A resume runs on the agent version that paused (each interrupt shows it as `agent_version`),
+  even if a newer version has been published; explicitly requesting another version is a 409.
+- If a resume run fails, is cancelled or times out after an answered tool has started, that item
+  comes back pending with the same ID and must be answered again.
 - Sending a new message to an `interrupted` thread abandons its pending items.
 - `max_steps` and `max_tokens_per_run` apply per run; each resume starts counting from zero.
 
