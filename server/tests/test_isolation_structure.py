@@ -111,3 +111,13 @@ def test_resource_routes_require_project_scope(app):
             f"{route.path} 没有 project_scope 依赖"
         )
     assert checked, "no resource routes checked"
+
+
+def test_no_websocket_routes_or_mounts(app):
+    from starlette.routing import Mount, WebSocketRoute
+
+    for rc in iter_route_contexts(app.routes):
+        assert not isinstance(rc.original_route, Mount | WebSocketRoute), (
+            f"{rc.path}: 新增 WebSocket 路由或 Mount 的里程碑，必须先把鉴权和作用域检查"
+            "扩展到它们，再放开这条断言"
+        )

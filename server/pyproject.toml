@@ -13,9 +13,13 @@ dependencies = [
     "httpx>=0.29.0",
     "langchain>=1.5.2",
     "langchain-anthropic>=1.9.0",
+    "langchain-mcp-adapters>=0.3.2",
     "langchain-openai>=1.8.8",
     # mcp 2.x moved to httpx2; the outbound guard (guarded_client) is httpx-only.
+    "langgraph>=1.2.25",
+    "langgraph-checkpoint-postgres>=3.2.1",
     "mcp<2",
+    "psycopg[binary,pool]>=3.3.10",
     "pydantic-settings>=2.16.4",
     "python-multipart>=0.0.34",
     "pyyaml>=6.0.4",
@@ -33,6 +37,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "langgraph-sdk>=0.4.14",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",

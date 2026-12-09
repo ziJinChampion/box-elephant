@@ -158,3 +158,15 @@ async def test_api_key_touch_survives_request_failure_without_committing_request
     db.expire_all()
     last_used = (await db.execute(select(ApiKey.last_used_at))).scalar_one()
     assert last_used is not None
+
+
+async def test_x_api_key_header(app, db, client):
+    from tests.factories import api_key_client
+
+    owner, _ = await project_client(app, db)
+    key = (await api_key_client(app, owner)).headers["Authorization"].removeprefix("Bearer ")
+    models = "/api/v1/models"
+    assert (await client.get(models, headers={"X-Api-Key": key})).status_code == 200
+    assert (await client.get(models, headers={"X-Api-Key": "be_bad"})).status_code == 401
+    both = {"Authorization": "Bearer be_bad", "X-Api-Key": key}
+    assert (await client.get(models, headers=both)).status_code == 401

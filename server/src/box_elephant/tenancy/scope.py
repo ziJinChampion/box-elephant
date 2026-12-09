@@ -89,6 +89,8 @@ async def _api_key_scope(authorization: str) -> Scope:
 
 async def project_scope(request: Request, db: SessionDep) -> Scope:
     authorization = request.headers.get("Authorization")
+    if authorization is None and (x_api_key := request.headers.get("X-Api-Key")) is not None:
+        authorization = f"Bearer {x_api_key}"
     if authorization is not None:
         return await _api_key_scope(authorization)
 

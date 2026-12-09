@@ -281,3 +281,64 @@ async def test_test_endpoint_holds_no_db_connection_during_call(app, db, monkeyp
     resp = await c.post(f"/api/v1/models/{ids['a']}/test")
     assert resp.json()["ok"] is True
     assert probe.seen == [0]
+
+
+@pytest.mark.parametrize("type_", ["openai", "anthropic", "openai_compatible"])
+def test_builders_set_timeout_and_retries(unit_env, type_):
+    config = ProviderConfig(type_, "http://127.0.0.1:9/v1" if "compat" in type_ else None, SECRET)
+    chat = PROVIDER_BUILDERS[type_](config, "m", {})
+    timeout = chat.default_request_timeout if type_ == "anthropic" else chat.request_timeout
+    assert timeout == get_settings().model_timeout_seconds
+    assert chat.max_retries == 2
+
+
+async def test_secrets_collector(app, db, monkeypatch):
+    _, project, _, ids = await _setup(app, db, ("b", []), ("a", ["b"]))
+    _by_model_id(monkeypatch, {"a": fake_model("x"), "b": fake_model("y")})
+    secrets: list[str] = []
+    await service.get_chat_model(db, _scope(project), ids["a"], secrets=secrets)
+    assert secrets == [SECRET, SECRET]
+
+
+async def test_failed_fallback_build_closes_primary(app, db, monkeypatch):
+    _, project, _, ids = await _setup(app, db, ("b", []), ("a", ["b"]))
+    closed = []
+
+    class _Client:
+        async def close(self):
+            closed.append(True)
+
+    class _Holder(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "holder"
+
+        @property
+        def root_async_client(self):
+            return _Client()
+
+        def _generate(self, *args: Any, **kwargs: Any) -> ChatResult:
+            raise NotImplementedError
+
+    def builder(config, model_id, params):
+        if model_id == "b":
+            raise RuntimeError("boom")
+        return _Holder()
+
+    patch_provider(monkeypatch, "openai_compatible", builder)
+    with pytest.raises(RuntimeError, match="boom"):
+        await service.get_chat_model(db, _scope(project), ids["a"])
+    assert closed == [True]
+
+
+async def test_test_endpoint_builder_error_is_ok_false(app, db, monkeypatch):
+    c, _, _, ids = await _setup(app, db, ("a", []))
+
+    def builder(config, model_id, params):
+        raise RuntimeError(f"boom {SECRET}")
+
+    patch_provider(monkeypatch, "openai_compatible", builder)
+    resp = await c.post(f"/api/v1/models/{ids['a']}/test")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False and SECRET not in body["error"]

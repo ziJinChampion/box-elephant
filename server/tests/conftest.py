@@ -16,7 +16,7 @@ from testcontainers.community.redis import RedisContainer
 
 from box_elephant.app import create_app
 from box_elephant.db import get_engine, get_sessionmaker
-from box_elephant.redis import get_redis
+from box_elephant.redis import get_blocking_redis, get_redis
 from box_elephant.settings import get_settings
 from tests.factories import OPEN_CLIENTS
 
@@ -38,6 +38,7 @@ def _clear_caches() -> None:
     get_engine.cache_clear()
     get_sessionmaker.cache_clear()
     get_redis.cache_clear()
+    get_blocking_redis.cache_clear()
 
 
 TEST_SECRET_KEY = "test-secret-key-0123456789abcdef-xyz"

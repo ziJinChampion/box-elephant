@@ -9,7 +9,7 @@ from langchain_core.language_models import BaseChatModel, LanguageModelInput
 from langchain_core.messages import BaseMessage
 from langchain_core.runnables import RunnableWithFallbacks
 from sqlalchemy import Select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from box_elephant.crypto import SecretDecryptError, decrypt_secret, encrypt_secret, redact
@@ -259,30 +259,48 @@ async def _chat_model(
     kwargs = params.model_dump(exclude_none=True) if params else {}
     model, provider = found[model_id]
     primary = _build(model, provider, kwargs, secrets)
-    fallback_ids = [uuid.UUID(f) for f in model.fallbacks]
-    fallbacks = await _load_active(db, scope, fallback_ids) if fallback_ids else {}
-    # Only this model's own fallbacks, in order; archived ones are skipped, never expanded.
-    built = [_build(*fallbacks[f], kwargs, secrets) for f in fallback_ids if f in fallbacks]
+    built: list[BaseChatModel] = []
+    try:
+        fallback_ids = [uuid.UUID(f) for f in model.fallbacks]
+        fallbacks = await _load_active(db, scope, fallback_ids) if fallback_ids else {}
+        # Only this model's own fallbacks, in order; archived ones are skipped, never expanded.
+        for f in fallback_ids:
+            if f in fallbacks:
+                built.append(_build(*fallbacks[f], kwargs, secrets))
+    except BaseException:
+        for m in (primary, *built):
+            await _close_one(m)
+        raise
     if not built:
         return primary
     return primary.with_fallbacks(built, exceptions_to_handle=RETRIABLE_ERRORS)
 
 
 async def get_chat_model(
-    db: AsyncSession, scope: Scope, model_id: uuid.UUID, params: SamplingParams | None = None
+    db: AsyncSession,
+    scope: Scope,
+    model_id: uuid.UUID,
+    params: SamplingParams | None = None,
+    *,
+    secrets: list[str] | None = None,
 ) -> ChatModel:
-    return await _chat_model(db, scope, model_id, params, [])
+    """`secrets`, when given, receives the plaintext keys decrypted for this build (callers
+    use it to redact error messages)."""
+    return await _chat_model(db, scope, model_id, params, secrets if secrets is not None else [])
 
 
-async def _close(chat: ChatModel) -> None:
+async def _close_one(m: object) -> None:
+    client = getattr(m, "root_async_client", None)
+    if client is not None:
+        await client.close()
+
+
+async def close_chat_model(chat: ChatModel) -> None:
     # Closes the per-build HTTP clients (the guarded one for openai_compatible). langchain-openai
     # never shares async clients between models, so this cannot close someone else's.
-    # ponytail: test_model only; M3 owns the general client lifecycle.
     models = [chat.runnable, *chat.fallbacks] if isinstance(chat, RunnableWithFallbacks) else [chat]
     for m in models:
-        client = getattr(m, "root_async_client", None)
-        if client is not None:
-            await client.close()
+        await _close_one(m)
 
 
 async def test_model(db: AsyncSession, scope: Scope, model_id: uuid.UUID) -> TestResult:
@@ -292,6 +310,11 @@ async def test_model(db: AsyncSession, scope: Scope, model_id: uuid.UUID) -> Tes
         chat = await _chat_model(db, scope, model_id, None, secrets)
     except Invalid as exc:  # undecryptable secret, unusable config
         return TestResult(ok=False, latency_ms=None, error=exc.detail)
+    except SQLAlchemyError:
+        raise
+    except Exception as exc:  # builder failure: report it, never a 500
+        error = redact(f"{type(exc).__name__}: {exc}", *secrets)[:ERROR_MAX]
+        return TestResult(ok=False, latency_ms=None, error=error)
     # Return the pooled DB connection before the outbound call (up to TEST_TIMEOUT), so slow
     # tenant endpoints cannot exhaust the pool.
     await db.commit()
@@ -303,5 +326,5 @@ async def test_model(db: AsyncSession, scope: Scope, model_id: uuid.UUID) -> Tes
         error = redact(f"{type(exc).__name__}: {exc}", *secrets)[:ERROR_MAX]
         return TestResult(ok=False, latency_ms=None, error=error)
     finally:
-        await _close(chat)
+        await close_chat_model(chat)
     return TestResult(ok=True, latency_ms=int((time.monotonic() - start) * 1000), error=None)

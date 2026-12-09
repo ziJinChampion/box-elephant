@@ -14,8 +14,10 @@ from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
 from box_elephant.outbound import BlockedDestination, guarded_client
+from box_elephant.settings import get_settings
 
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # per HTTP response from a tenant endpoint
+MODEL_MAX_RETRIES = 2
 
 
 @dataclass(frozen=True)
@@ -39,12 +41,29 @@ def _secret(api_key: str | None) -> SecretStr:
     return SecretStr(api_key or "")
 
 
+def _limits(params: dict[str, Any]) -> dict[str, Any]:
+    # Per-request timeout and bounded retries; explicit params still win (tests set max_retries=0).
+    return {
+        "timeout": get_settings().model_timeout_seconds,
+        "max_retries": MODEL_MAX_RETRIES,
+        **params,
+    }
+
+
 def _openai(config: ProviderConfig, model: str, params: dict[str, Any]) -> BaseChatModel:
-    return ChatOpenAI(model=model, api_key=_secret(config.api_key), **params)
+    return ChatOpenAI(
+        model=model,
+        api_key=_secret(config.api_key),
+        **_limits(params),
+    )
 
 
 def _anthropic(config: ProviderConfig, model: str, params: dict[str, Any]) -> BaseChatModel:
-    return ChatAnthropic(model_name=model, api_key=_secret(config.api_key), **params)
+    return ChatAnthropic(
+        model_name=model,
+        api_key=_secret(config.api_key),
+        **_limits(params),
+    )
 
 
 def _openai_compatible(config: ProviderConfig, model: str, params: dict[str, Any]) -> BaseChatModel:
@@ -56,7 +75,7 @@ def _openai_compatible(config: ProviderConfig, model: str, params: dict[str, Any
         base_url=config.base_url,
         http_async_client=guarded_client(max_response_bytes=MAX_RESPONSE_BYTES),
         http_client=httpx.Client(transport=_NoSyncTransport()),
-        **params,
+        **_limits(params),
     )
 
 
