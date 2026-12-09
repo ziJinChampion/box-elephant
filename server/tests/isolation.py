@@ -20,6 +20,7 @@ CHILD_TABLES: dict[str, str] = {
     "skill_versions": "skills",
     "skill_files": "skills",
     "agent_versions": "agents",
+    "runs": "threads",
 }
 
 

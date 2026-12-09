@@ -8,6 +8,7 @@ from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from box_elephant.runtime.checkpoint import setup_checkpointer
 from box_elephant.settings import get_settings
 
 MIGRATE_LOCK_ID = 727001
@@ -28,6 +29,7 @@ async def _migrate() -> None:
             try:
                 config = Config(str(ALEMBIC_INI))
                 await asyncio.to_thread(_upgrade, config)
+                await setup_checkpointer()
             finally:
                 await conn.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": MIGRATE_LOCK_ID})
     finally:

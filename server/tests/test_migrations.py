@@ -43,3 +43,18 @@ async def test_invites_role_check_constraint_exists(db: AsyncSession) -> None:
         text("SELECT conname FROM pg_constraint WHERE conrelid = 'invites'::regclass")
     )
     assert "ck_invites_role" in {r[0] for r in rows}
+
+
+async def test_autogenerate_ignores_checkpoint_tables(db: AsyncSession) -> None:
+    rows = await db.execute(text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'"))
+    assert {r[0] for r in rows} >= {
+        "checkpoints",
+        "checkpoint_blobs",
+        "checkpoint_writes",
+        "checkpoint_migrations",
+    }
+    # Same comparison as alembic check: the checkpoint tables exist yet produce no diff.
+    result = subprocess.run(
+        ["uv", "run", "alembic", "check"], capture_output=True, text=True, cwd=SERVER_DIR
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

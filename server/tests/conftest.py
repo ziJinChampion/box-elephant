@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import os
 from collections.abc import AsyncIterator, Iterator
@@ -17,6 +18,7 @@ from testcontainers.community.redis import RedisContainer
 from box_elephant.app import create_app
 from box_elephant.db import get_engine, get_sessionmaker
 from box_elephant.redis import get_blocking_redis, get_redis
+from box_elephant.runtime.checkpoint import close_checkpointer, setup_checkpointer
 from box_elephant.settings import get_settings
 from tests.factories import OPEN_CLIENTS
 
@@ -66,12 +68,20 @@ def _env() -> Iterator[None]:
         os.environ["BE_SECRET_KEY"] = TEST_SECRET_KEY
         _clear_caches()
         command.upgrade(Config(str(ALEMBIC_INI)), "head")
+        asyncio.run(setup_checkpointer())
         yield
         _clear_caches()
 
 
+@pytest_asyncio.fixture(loop_scope="session", scope="session")
+async def _checkpointer(_env: None) -> AsyncIterator[None]:
+    # The pool lives on the session event loop, so it is closed from there too.
+    yield
+    await close_checkpointer()
+
+
 @pytest_asyncio.fixture(loop_scope="session")
-async def app(_env: None) -> AsyncIterator[FastAPI]:
+async def app(_env: None, _checkpointer: None) -> AsyncIterator[FastAPI]:
     yield create_app()
 
 
@@ -100,7 +110,8 @@ async def _cleanup(request: pytest.FixtureRequest) -> AsyncIterator[None]:
         rows = await conn.execute(
             text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
         )
-        tables = [t for (t,) in rows if t != "alembic_version"]
+        # Both record applied migrations; emptying them would make the schema look unapplied.
+        tables = [t for (t,) in rows if t not in ("alembic_version", "checkpoint_migrations")]
         if tables:
             names = ", ".join(f'"{t}"' for t in tables)
             await conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))

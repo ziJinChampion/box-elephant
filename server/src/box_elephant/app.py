@@ -11,6 +11,7 @@ from box_elephant.errors import install_error_handlers
 from box_elephant.gateway.routes import router as gateway_router
 from box_elephant.mcp_servers.routes import router as mcp_servers_router
 from box_elephant.redis import get_redis
+from box_elephant.runtime.routes import router as runtime_router
 from box_elephant.skills.routes import MAX_UPLOAD_BYTES
 from box_elephant.skills.routes import router as skills_router
 from box_elephant.tenancy.routes import router as tenancy_router
@@ -48,4 +49,5 @@ def create_app() -> FastAPI:
     app.include_router(mcp_servers_router)
     app.include_router(skills_router)
     app.include_router(agents_router)
+    app.include_router(runtime_router)
     return app
