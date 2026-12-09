@@ -52,7 +52,7 @@ _LOST_ERROR = "worker lost; max attempts exceeded"
 @dataclass(frozen=True)
 class RunSpec:
     agent_id: uuid.UUID
-    agent_version: int
+    agent_version: int | None  # None only for a resume: the version the thread paused at
     input: dict[str, Any] | None
     command: dict[str, Any] | None  # {"resume": {interrupt id: answer}}; None for input
     context: dict[str, str]
@@ -193,12 +193,20 @@ async def create_run(db: AsyncSession, scope: Scope, thread_id: uuid.UUID, spec:
         ).all()
     )
     command = None
+    version = spec.agent_version
     if spec.command is not None:  # a resume answers the pending interrupts, so never queues
         if counts:
             raise Conflict("thread is busy")
         if thread.status != "interrupted":
             raise Conflict("thread is not interrupted")
+        # A newer version may no longer gate the tool a reviewer rejected: resume where it paused.
+        paused = {i["agent_version"] for i in thread.interrupts}
+        if len(paused) != 1 or version not in (None, *paused):
+            shown = ", ".join(map(str, sorted(paused)))
+            raise Conflict(f"thread is interrupted at agent version {shown}")
+        (version,) = paused
         command = {"resume": validate_resume(thread.interrupts, spec.command["resume"])}
+    assert version is not None
     if spec.multitask_strategy == "reject" and counts:
         raise Conflict("thread is busy")
     if counts.get("pending", 0) >= MAX_QUEUED_PER_THREAD:
@@ -207,7 +215,7 @@ async def create_run(db: AsyncSession, scope: Scope, thread_id: uuid.UUID, spec:
         project_id=scope.project_id,
         thread_id=thread.id,
         agent_id=spec.agent_id,
-        agent_version=spec.agent_version,
+        agent_version=version,
         kwargs={"input": spec.input, "command": command},
         context_enc=encrypt_secret(json.dumps(spec.context)) if spec.context else None,
         stream_modes=spec.stream_modes,
@@ -377,9 +385,19 @@ async def finish(
         if interrupts is not None:
             old = await conn.scalar(select(Thread.interrupts).where(Thread.id == run.thread_id))
             # An attempt cut short before re-reaching a subagent's pause point does not know
-            # that interrupt's path; the one recorded when it was raised stays.
-            paths = {i["id"]: i["agent_path"] for i in old or []}
-            kept = [{**i, "agent_path": paths.get(i["id"], i["agent_path"])} for i in interrupts]
+            # that interrupt's path; the one recorded when it was raised stays. Likewise the
+            # version that raised an interrupt stays: a resume must run on it.
+            raised = {i["id"]: i for i in old or []}
+            kept = [
+                {
+                    **i,
+                    "agent_path": raised.get(i["id"], i)["agent_path"],
+                    "agent_version": raised.get(i["id"], {}).get(
+                        "agent_version", run.agent_version
+                    ),
+                }
+                for i in interrupts
+            ]
             await conn.execute(
                 update(Thread).where(Thread.id == run.thread_id).values(interrupts=kept)
             )

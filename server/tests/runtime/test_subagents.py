@@ -390,6 +390,18 @@ async def test_long_subagent_name_fails_build(app, db, monkeypatch, worker):
     assert error.startswith("agent name is too long to mount as a subagent")
 
 
+async def test_unpinned_subagent_fails_build(app, db, monkeypatch):
+    env = await _env(app, db, monkeypatch)
+    child, _ = await _child(env, "child", steps("child"))
+    agent_id = await _parent(env, child)
+    async with get_engine().begin() as conn:  # publish always pins; simulate a row that did not
+        await conn.execute(
+            text("UPDATE agent_versions SET config = config #- '{subagents,0,version}'")
+        )
+    with pytest.raises(BuildError, match=f"subagent version not pinned: {child}"):
+        await _build(env, agent_id)
+
+
 async def test_failed_child_build_closes_models(app, db, monkeypatch):
     env = await _env(app, db, monkeypatch)
     first, _ = await _child(env, "first", steps("first"))

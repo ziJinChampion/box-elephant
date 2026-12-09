@@ -219,11 +219,12 @@ async def build_agent(
                 child = await agents_service.get_agent(db, scope, sub.agent)
             except NotFound:
                 raise BuildError(f"agent is archived or missing: {sub.agent}") from None
-            pinned = sub.version or child.current_version  # always pinned at publish
+            if sub.version is None:  # publish always pins; floating would dodge resume pinning
+                raise BuildError(f"subagent version not pinned: {sub.agent}")
             try:
-                cv = await agents_service.get_version(db, child, pinned)
+                cv = await agents_service.get_version(db, child, sub.version)
             except NotFound:
-                raise BuildError(f"agent version not found: {sub.agent}@{pinned}") from None
+                raise BuildError(f"agent version not found: {sub.agent}@{sub.version}") from None
             name = subagent_tool_name(child.name)
             if name is None:
                 raise BuildError(f"agent name is too long to mount as a subagent: {child.name}")

@@ -286,14 +286,16 @@ async def _run_spec(db: AsyncSession, scope: Scope, body: RunCreate) -> queue.Ru
     metadata = _check_metadata(body.metadata)
 
     agent = await _assistant(db, scope, body.assistant_id)
-    agent_version = agent.current_version if requested is None else requested
-    found = await db.execute(
-        select(AgentVersion.id).where(
-            AgentVersion.agent_id == agent.id, AgentVersion.version == agent_version
+    # A resume without a version runs on the one the thread paused at (set under its lock).
+    agent_version = requested if requested is not None or command else agent.current_version
+    if agent_version is not None:
+        found = await db.execute(
+            select(AgentVersion.id).where(
+                AgentVersion.agent_id == agent.id, AgentVersion.version == agent_version
+            )
         )
-    )
-    if found.first() is None:
-        raise Invalid("agent version not found")
+        if found.first() is None:
+            raise Invalid("agent version not found")
     return queue.RunSpec(
         agent_id=agent.id,
         agent_version=agent_version,

@@ -457,13 +457,14 @@ APPROVE = {
 }
 
 
-def _intr(id_: str, agent_path: list[str] | None = None) -> dict:
+def _intr(id_: str, agent_path: list[str] | None = None, agent_version: int = 1) -> dict:
     return {
         "id": id_,
         "value": {"type": "tool_approval"},
         "response_schema": APPROVE,
         "task_id": "t1",
         "agent_path": agent_path or ["bot"],
+        "agent_version": agent_version,
     }
 
 
@@ -532,15 +533,17 @@ async def test_cancelled_or_swept_run_leaves_thread_interrupted(app, db):
     assert row.status == "interrupted" and row.interrupts == [_intr("x")]
 
 
-async def test_finish_keeps_known_agent_path(app, db):
+async def test_finish_keeps_known_agent_path_and_version(app, db):
     _, scope, agent_id = await _setup(app, db)
     thread = await _interrupted_thread(db, scope, agent_id, _intr("x", ["a", "b"]))
-    claimed = await _claimed_on(db, scope, agent_id, thread.id)
+    claimed = dataclasses.replace(
+        await _claimed_on(db, scope, agent_id, thread.id), agent_version=2
+    )
     assert await queue.finish(
         claimed, "interrupted", **DONE, interrupts=[_intr("x", ["a"]), _intr("y", ["a", "c"])]
     )
     row = await _thread(db, thread.id)
-    assert row.interrupts == [_intr("x", ["a", "b"]), _intr("y", ["a", "c"])]
+    assert row.interrupts == [_intr("x", ["a", "b"]), _intr("y", ["a", "c"], agent_version=2)]
 
 
 @pytest.mark.parametrize(

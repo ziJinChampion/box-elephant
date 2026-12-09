@@ -13,10 +13,11 @@ from sqlalchemy import func, select, text
 from box_elephant.db import get_engine
 from box_elephant.runtime import harness, queue
 from box_elephant.runtime import tools as runtime_tools
+from box_elephant.runtime import worker as worker_module
 from box_elephant.runtime.checkpoint import get_checkpointer
 from box_elephant.runtime.models import Run
 from box_elephant.runtime.worker import execute
-from tests.agents.helpers import make_agent, make_model
+from tests.agents.helpers import make_agent, make_model, publish
 from tests.conftest import fast_worker_settings, wait_for_status
 from tests.factories import project_client
 from tests.runtime.test_harness import Env, _agent, _call, _env, _mcp, _reply
@@ -141,7 +142,7 @@ async def test_gated_tool_interrupts_run(app, db, monkeypatch, mcp_server, worke
     assert out["status"] == "interrupted"
     ((task_id, group),) = out["interrupts"].items()
     (intr,) = group
-    assert set(intr) == {"id", "value", "response_schema", "task_id", "agent_path"}
+    assert set(intr) == {"id", "value", "response_schema", "task_id", "agent_path", "agent_version"}
     assert intr["task_id"] == task_id and intr["agent_path"] == ["a"]
     assert intr["value"]["name"] == ECHO and intr["value"]["args"] == {"text": "x"}
 
@@ -339,6 +340,56 @@ async def test_resume_must_resend_context(app, db, monkeypatch, mcp_server, work
     assert mcp_server.calls == [("echo", {"text": "x"})]
 
 
+async def test_resume_runs_on_the_version_that_paused(app, db, monkeypatch, mcp_server, worker):
+    env = await _env(app, db, monkeypatch, echoes("x"))
+    sid = await _mcp(env, mcp_server)
+    agent_id = await _agent(env, mcp_servers=[{"server": sid, "require_approval": ["echo"]}])
+    thread, (intr,) = await _interrupted(env, agent_id)
+    assert intr["agent_version"] == 1
+    ungated = {"model": env.model_id, "mcp_servers": [{"server": sid}]}
+    await publish(env.c, agent_id, ungated, 1)
+    answers = {intr["id"]: {"type": "reject", "message": "no"}}
+
+    before = await _run_count(db)
+    resp = await _post(
+        env, thread, _resume(agent_id, answers, config={"configurable": {"agent_version": 2}})
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == "thread is interrupted at agent version 1"
+    assert await _run_count(db) == before
+
+    run = await run_to_end(env, thread, _resume(agent_id, answers))
+    assert run["status"] == "success"
+    assert (await _row(db, run["run_id"])).agent_version == 1
+    assert mcp_server.calls == []
+
+
+async def test_failed_build_on_newer_version_keeps_paused_version(
+    app, db, monkeypatch, mcp_server, worker
+):
+    env = await _env(app, db, monkeypatch, echoes("x"))
+    sid = await _mcp(env, mcp_server)
+    agent_id = await _agent(env, mcp_servers=[{"server": sid, "require_approval": ["echo"]}])
+    thread, (intr,) = await _interrupted(env, agent_id)
+    await publish(env.c, agent_id, {"model": env.model_id, "mcp_servers": [{"server": sid}]}, 1)
+    real_build = worker_module.build_agent
+
+    async def build(db, scope, agent_id, version, **kw):
+        if version == 2:
+            raise harness.BuildError("v2 down")
+        return await real_build(db, scope, agent_id, version, **kw)
+
+    monkeypatch.setattr(worker_module, "build_agent", build)
+    assert (await run_to_end(env, thread, _input(agent_id, "second")))["status"] == "error"
+    assert await pending(env, thread) == [intr]
+
+    answers = {intr["id"]: {"type": "reject", "message": "no"}}
+    run = await run_to_end(env, thread, _resume(agent_id, answers))
+    assert run["status"] == "success"
+    assert (await _row(db, run["run_id"])).agent_version == 1
+    assert mcp_server.calls == []
+
+
 async def test_failed_resume_keeps_other_interrupts(app, db, monkeypatch, mcp_server, worker):
     env, agent_id = await _setup(app, db, monkeypatch, mcp_server, echoes("a", "b"))
     thread, intrs = await _interrupted(env, agent_id)
@@ -466,6 +517,7 @@ FAKE = {
     "response_schema": {"type": "object"},
     "task_id": "t",
     "agent_path": ["a"],
+    "agent_version": 1,
 }
 
 
