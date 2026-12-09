@@ -289,11 +289,15 @@ async def claim(worker_id: str) -> ClaimedRun | None:
     return None if row is None else ClaimedRun(**row)
 
 
-async def heartbeat(worker_id: str) -> dict[uuid.UUID, bool]:
+async def heartbeat(worker_id: str, run_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, bool]:
+    """Refreshes only `run_ids` (the runs the worker still executes): a run whose task died
+    without settling must go stale and be swept, not be kept alive forever."""
+    if not run_ids:
+        return {}
     async with get_engine().begin() as conn:
         rows = await conn.execute(
             update(Run)
-            .where(Run.worker_id == worker_id, Run.status == "running")
+            .where(Run.worker_id == worker_id, Run.status == "running", Run.id.in_(run_ids))
             .values(heartbeat_at=func.now())
             .returning(Run.id, Run.cancel_requested)
         )
@@ -333,12 +337,12 @@ async def finish(
     return True
 
 
-async def release(run: ClaimedRun) -> bool:
+async def release(run: ClaimedRun, *, usage: dict[str, int]) -> bool:
     async with get_engine().begin() as conn:
         result = await conn.execute(
             update(Run)
             .where(_owned(run))
-            .values(status="pending", worker_id=None, attempts=Run.attempts - 1)
+            .values(status="pending", worker_id=None, attempts=Run.attempts - 1, usage=usage)
             .returning(Run.id)
         )
         released = result.first() is not None

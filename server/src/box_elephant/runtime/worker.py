@@ -108,8 +108,10 @@ async def _settle(
             await built.aclose()
         except Exception:
             logger.exception("closing the model of run %s failed", run.id)
+    # ponytail: a `lost` attempt's tokens go unrecorded (no ownership left to write with);
+    # per-call llm spans (phase 2) fix that.
     if release:
-        await queue.release(run)
+        await queue.release(run, usage=_usage(run, built))
     elif status is not None and await queue.finish(
         run,
         status,
@@ -241,7 +243,7 @@ class Worker:
             await asyncio.sleep(get_settings().heartbeat_interval_seconds)
             local = list(self._tasks)  # taken before the query: later claims are not judged
             try:
-                owned = await queue.heartbeat(self.worker_id)
+                owned = await queue.heartbeat(self.worker_id, local)
             except Exception:
                 logger.exception("heartbeat failed")
                 continue

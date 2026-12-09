@@ -305,7 +305,16 @@ async def _blocked_run(app, db, monkeypatch, mcp_server, fn=None) -> tuple[Env, 
     return env, run, gate
 
 
-async def test_cancel_running_run(app, db, monkeypatch, mcp_server, worker):
+async def test_cancel_running_run(app, db, monkeypatch, mcp_server):
+    # Heartbeats too slow to matter: only the pub/sub notice can cancel within 2 s.
+    monkeypatch.setenv("BE_HEARTBEAT_INTERVAL_SECONDS", "30")
+    monkeypatch.setenv("BE_HEARTBEAT_TIMEOUT_SECONDS", "90")
+    get_settings.cache_clear()
+    async with Running():
+        await _cancel_running_run(app, db, monkeypatch, mcp_server)
+
+
+async def _cancel_running_run(app, db, monkeypatch, mcp_server) -> None:
     env, run, _ = await _blocked_run(app, db, monkeypatch, mcp_server)
     await queue.request_cancel(db, env.scope, run.thread_id, run.id)
     await wait_for_status(db, run.id, "cancelled", timeout=2)
@@ -545,26 +554,21 @@ async def test_graceful_stop_releases_runs(app, db, monkeypatch, mcp_server):
         await wait_for_status(db, run.id, "success")
 
 
-async def test_usage_accumulates_across_attempts(app, db, monkeypatch):
-    env = await _env(app, db, monkeypatch)
-    run = await _new_run(db, env, await _agent(env))
-    async with get_engine().begin() as conn:
-        # Tokens an earlier, lost attempt of this run already used.
-        await conn.execute(
-            text("UPDATE runs SET usage = CAST(:u AS jsonb) WHERE id = :id"),
-            {
-                "u": json.dumps({"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 4}),
-                "id": run.id,
-            },
-        )
-    async with Running():
+async def test_usage_accumulates_across_attempts(app, db, monkeypatch, mcp_server):
+    env = await _env(app, db, monkeypatch, echo_calls(SLOW))
+    gate = Gate(times=1)
+    gate.install(monkeypatch)
+    agent_id = await _agent(env, mcp_servers=[{"server": await _mcp(env, mcp_server)}])
+    run = await _new_run(db, env, agent_id)
+    async with Running():  # first attempt: one model call, then stopped mid-tool
+        await asyncio.wait_for(gate.entered.wait(), 10)
+    row = await wait_for_status(db, run.id, "pending")
+    first = {"input_tokens": 3, "output_tokens": 2, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert row.usage == first
+    async with Running():  # second attempt: the tool result, then the final answer
         row = await wait_for_status(db, run.id, "success")
-    assert row.usage == {
-        "input_tokens": 13,
-        "output_tokens": 7,
-        "cache_read_tokens": 4,
-        "cache_write_tokens": 0,
-    }
+    assert len(env.calls) == 2
+    assert row.usage == {**first, "input_tokens": 6, "output_tokens": 4}
 
 
 # --- Redis degradation and wake-up ---

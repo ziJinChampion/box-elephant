@@ -161,9 +161,23 @@ async def test_heartbeat_reports_cancel_flag_and_only_own_runs(app, db):
     mine, theirs = await queue.claim("w1"), await queue.claim("w2")
     assert mine is not None and theirs is not None
     await queue.request_cancel(db, scope, mine.thread_id, mine.id)
-    assert await queue.heartbeat("w1") == {mine.id: True}
-    assert await queue.heartbeat("w2") == {theirs.id: False}
-    assert await queue.heartbeat("nobody") == {}
+    both = [mine.id, theirs.id]
+    assert await queue.heartbeat("w1", both) == {mine.id: True}
+    assert await queue.heartbeat("w2", both) == {theirs.id: False}
+    assert await queue.heartbeat("nobody", both) == {}
+    assert await queue.heartbeat("w1", []) == {}
+
+
+async def test_heartbeat_skips_owned_runs_not_listed(app, db):
+    _, scope, agent_id = await _setup(app, db)
+    await _new_run(db, scope, agent_id)
+    run = await queue.claim("w1")
+    assert run is not None
+    await _make_stale(run.id)
+    before = (await _run(db, run.id)).heartbeat_at
+    assert await queue.heartbeat("w1", [uuid.uuid4()]) == {}
+    assert (await _run(db, run.id)).heartbeat_at == before
+    assert await queue.sweep() == [(run.id, "pending")]
 
 
 async def test_finish_requires_ownership(app, db):
@@ -212,11 +226,11 @@ async def test_release_returns_run_to_queue(app, db):
     _, run = await _new_run(db, scope, agent_id, context={"k": "v"})
     claimed = await queue.claim("w")
     assert claimed is not None
-    assert await queue.release(claimed)
+    assert await queue.release(claimed, usage={"input_tokens": 3})
     row = await _run(db, run.id)
     assert row.status == "pending" and row.attempts == 0 and row.worker_id is None
-    assert row.context_enc is not None
-    assert await queue.release(claimed) is False
+    assert row.context_enc is not None and row.usage == {"input_tokens": 3}
+    assert await queue.release(claimed, usage={}) is False
 
 
 async def _make_stale(run_id: uuid.UUID, attempts: int | None = None) -> None:
