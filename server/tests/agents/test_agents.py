@@ -34,7 +34,11 @@ async def test_create_publishes_v1(app, db):
     assert body["current_version"] == 1 and body["kind"] == "hosted"
     assert body["description"] == "helps"
     assert body["config"]["model"] == model
-    assert body["config"]["limits"] == {"max_steps": 50, "max_tokens_per_run": 200_000}
+    assert body["config"]["limits"] == {
+        "max_steps": 50,
+        "max_tokens_per_run": 200_000,
+        "compact_at_tokens": 100_000,
+    }
     assert body["outdated_refs"] == []
     assert (await c.get(f"{URL}/{body['id']}")).json() == body
     listed = (await c.get(URL)).json()

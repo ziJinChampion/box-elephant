@@ -48,6 +48,7 @@ class SubagentMount(_Strict):
 class Limits(_Strict):
     max_steps: int = Field(default=50, ge=1, le=500)
     max_tokens_per_run: int = Field(default=200_000, ge=1_000, le=10_000_000)
+    compact_at_tokens: int = Field(default=100_000, ge=1_000, le=2_000_000)  # summarise history
 
 
 class AgentConfig(_Strict):

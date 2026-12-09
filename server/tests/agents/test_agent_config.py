@@ -93,3 +93,15 @@ def test_bounds_accept_edges():
 def test_duplicates_rejected(extra):
     with pytest.raises(ValidationError):
         AgentConfig.model_validate({"model": M, **extra(_u())})
+
+
+def test_compact_at_tokens_default_and_bounds():
+    assert AgentConfig.model_validate({"model": M}).limits.compact_at_tokens == 100_000
+    for bad in (999, 2_000_001):
+        with pytest.raises(ValidationError):
+            AgentConfig.model_validate({"model": M, "limits": {"compact_at_tokens": bad}})
+    # Versions stored before the key existed still load.
+    old = AgentConfig.model_validate(
+        {"model": M, "limits": {"max_steps": 5, "max_tokens_per_run": 5_000}}
+    )
+    assert old.limits.compact_at_tokens == 100_000
