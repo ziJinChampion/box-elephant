@@ -1,6 +1,7 @@
 """Build a runnable agent graph from a pinned agent version."""
 
 import logging
+import traceback
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from box_elephant.agents import service as agents_service
 from box_elephant.agents.schemas import AgentConfig
+from box_elephant.crypto import redact
 from box_elephant.errors import Invalid, NotFound
 from box_elephant.gateway.service import ChatModel, close_chat_model, get_chat_model
 from box_elephant.mcp_servers import service as mcp_service
@@ -108,7 +110,11 @@ class TokenBudgetMiddleware(AgentMiddleware[Any, RunContext, Any]):
 def _on_tool_error(exc: Exception, request: ToolCallRequest) -> str:
     name = request.tool_call["name"]
     # The model only sees the exception type: messages can carry secrets or internals.
-    logger.warning("tool %s failed", name, exc_info=exc)
+    # The log keeps the stack trace, with this run's secrets redacted.
+    secrets = cast(RunContext, request.runtime.context).secrets
+    logger.warning(
+        "tool %s failed\n%s", name, redact("".join(traceback.format_exception(exc)), *secrets)
+    )
     return f"Tool `{name}` failed: {type(exc).__name__}"
 
 

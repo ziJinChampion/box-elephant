@@ -551,3 +551,22 @@ async def test_context_is_not_checkpointed(app, db, monkeypatch, mcp_server):
                     {"t": thread},
                 )
                 assert hit.scalar_one() == 0, table
+
+
+async def test_tool_error_log_is_redacted(app, db, monkeypatch, mcp_server, caplog):
+    env = await _env(app, db, monkeypatch, tool_then_answer("mcp__srv__echo", {"text": "x"}))
+    sid = await _mcp(env, mcp_server)
+    built = await _build(
+        env, await _agent(env, mcp_servers=[{"server": sid}]), forward={"k": "Bearer leaked-123"}
+    )
+
+    def boom(**kwargs: Any) -> httpx.AsyncClient:
+        raise RuntimeError("server said: Bearer leaked-123")
+
+    monkeypatch.setattr(runtime_tools, "guarded_client", boom)
+    with caplog.at_level("WARNING", logger="box_elephant.runtime.harness"):
+        (tm,) = _tool_messages(await _run(built))
+    assert tm.status == "error"
+    assert "mcp__srv__echo" in caplog.text and "RuntimeError" in caplog.text
+    assert "Traceback" in caplog.text
+    assert "leaked-123" not in caplog.text
