@@ -135,6 +135,8 @@ async def _cleanup(request: pytest.FixtureRequest) -> AsyncIterator[None]:
     get_settings.cache_clear()  # settings a test changed through monkeypatch are undone by now
     while OPEN_CLIENTS:
         await OPEN_CLIENTS.pop().aclose()
+    if "mcp_server" in request.fixturenames:
+        request.getfixturevalue("mcp_server").calls.clear()
     if "_env" not in request.fixturenames and "app" not in request.fixturenames:
         return
     async with get_engine().begin() as conn:

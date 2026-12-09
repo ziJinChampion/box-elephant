@@ -1,21 +1,25 @@
 """Build a runnable agent graph from a pinned agent version."""
 
+import fnmatch
 import logging
 import traceback
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
+    HumanInTheLoopMiddleware,
+    InterruptOnConfig,
     ModelCallLimitMiddleware,
     SummarizationMiddleware,
     ToolCallRequest,
     ToolErrorMiddleware,
     hook_config,
 )
+from langchain.agents.middleware.human_in_the_loop import DecisionType
 from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, RemoveMessage, ToolMessage
@@ -28,17 +32,27 @@ from langgraph.runtime import Runtime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from box_elephant.agents import service as agents_service
-from box_elephant.agents.schemas import AgentConfig
+from box_elephant.agents.schemas import AgentConfig, McpMount
 from box_elephant.crypto import redact
 from box_elephant.errors import Invalid, NotFound
 from box_elephant.gateway.service import ChatModel, close_chat_model, get_chat_model
 from box_elephant.mcp_servers import service as mcp_service
+from box_elephant.mcp_servers.models import McpServer
 from box_elephant.runtime.context import RunContext
-from box_elephant.runtime.tools import LoadedSkill, mcp_tools, skill_tools, skills_prompt
+from box_elephant.runtime.tools import (
+    ASK_USER,
+    LoadedSkill,
+    ask_user_tool,
+    mcp_tools,
+    skill_tools,
+    skills_prompt,
+)
 from box_elephant.skills import service as skills_service
 from box_elephant.tenancy.scope import Scope
 
 logger = logging.getLogger(__name__)
+
+TOOL_DECISIONS: list[DecisionType] = ["approve", "edit", "reject"]
 
 
 class BuildError(Exception):
@@ -103,14 +117,19 @@ def _on_tool_error(exc: Exception, request: ToolCallRequest) -> str:
 
 
 def _unavailable(config: AgentConfig) -> list[str]:
-    features = []
-    if config.subagents:
-        features.append("subagents")
-    if config.ask_user:
-        features.append("ask_user")
-    if any(m.require_approval for m in config.mcp_servers):
-        features.append("require_approval")
-    return features
+    return ["subagents"] if config.subagents else []
+
+
+def approval_rules(
+    server: McpServer, mount: McpMount, tools: Sequence[BaseTool]
+) -> dict[str, InterruptOnConfig]:
+    """`tools` come from `mcp_tools`, already whitelisted; patterns match the raw tool name."""
+    prefix = f"mcp__{server.name}__"
+    return {
+        t.name: {"allowed_decisions": TOOL_DECISIONS}
+        for t in tools
+        if any(fnmatch.fnmatchcase(t.name.removeprefix(prefix), p) for p in mount.require_approval)
+    }
 
 
 async def build_agent(
@@ -135,7 +154,7 @@ async def build_agent(
         raise BuildError(f"agent version not found: {version}") from None
     config = AgentConfig.model_validate(av.config)
     if features := _unavailable(config):
-        # Refuse rather than run approval-gated tools without approval (lifted in M3b).
+        # Refuse rather than run the agent without its subagents (lifted later in M3b).
         raise BuildError(
             f"this agent uses features that are not available yet: {', '.join(features)}"
         )
@@ -149,6 +168,7 @@ async def build_agent(
         raise BuildError(exc.detail) from None
     try:
         tools: list[BaseTool] = []
+        interrupt_on: dict[str, bool | InterruptOnConfig] = {}
         catalog_hashes: dict[str, str] = {}
         for mount in config.mcp_servers:
             try:
@@ -160,7 +180,9 @@ async def build_agent(
             except Invalid as exc:
                 raise BuildError(exc.detail) from None
             secrets += headers.values()
-            tools += mcp_tools(server, mount, headers)
+            mounted = mcp_tools(server, mount, headers)
+            tools += mounted
+            interrupt_on |= approval_rules(server, mount, mounted)
             if server.catalog_hash is not None:
                 catalog_hashes[str(server.id)] = server.catalog_hash
 
@@ -181,6 +203,9 @@ async def build_agent(
                 )
             )
         tools += skill_tools(skills)
+        if config.ask_user:
+            tools.append(ask_user_tool())
+            interrupt_on[ASK_USER] = {"allowed_decisions": ["respond"]}
         secrets += forward.values()
 
         primary = chat.runnable if isinstance(chat, RunnableWithFallbacks) else chat
@@ -194,6 +219,12 @@ async def build_agent(
             TokenBudgetMiddleware(),
             ToolErrorMiddleware(_on_tool_error),
         ]
+        if interrupt_on:
+            # Before ToolErrorMiddleware, so an answer that fails the interrupt's schema
+            # raises to the caller (nothing saved) instead of becoming a tool error.
+            middleware.insert(
+                -1, HumanInTheLoopMiddleware(interrupt_on=interrupt_on, interrupt_mode="per_call")
+            )
         graph = create_agent(
             # A model with fallbacks is a RunnableWithFallbacks; create_agent only calls
             # bind_tools/ainvoke on it, which it forwards to every model in the chain.

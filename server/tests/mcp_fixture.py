@@ -11,16 +11,6 @@ import uvicorn
 from mcp.server.fastmcp import FastMCP
 
 
-def echo(text: str) -> str:
-    """Echo the text back."""
-    return text
-
-
-def add(a: int, b: int) -> int:
-    """Add two integers."""
-    return a + b
-
-
 def _filler() -> str:
     return ""
 
@@ -32,6 +22,7 @@ class McpFixture:
             self.port: int = s.getsockname()[1]
         self.url = f"http://127.0.0.1:{self.port}/mcp"
         self.last_headers: dict[str, str] = {}
+        self.calls: list[tuple[str, dict[str, Any]]] = []  # (tool name, args), in arrival order
         self._n = 2
         self._mcp: FastMCP[Any] | None = None
         self._server: uvicorn.Server | None = None
@@ -52,6 +43,17 @@ class McpFixture:
         # A FastMCP session manager runs only once, so every start gets a fresh server.
         n, self._n = self._n, 2
         self._mcp = FastMCP("fixture", stateless_http=True, json_response=True)
+
+        def echo(text: str) -> str:
+            """Echo the text back."""
+            self.calls.append(("echo", {"text": text}))
+            return text
+
+        def add(a: int, b: int) -> int:
+            """Add two integers."""
+            self.calls.append(("add", {"a": a, "b": b}))
+            return a + b
+
         self._mcp.add_tool(echo)
         self._mcp.add_tool(add)
         self.set_tools(n)

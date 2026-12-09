@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 MCP_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 SKILL_FILE_MAX_CHARS = 100_000
+ASK_USER = "ask_user"
 
 
 def mcp_tool_name(server_name: str, tool_name: str) -> str | None:
@@ -73,6 +74,17 @@ def mcp_tools(server: McpServer, mount: McpMount, headers: dict[str, str]) -> li
         converted.name = name
         tools.append(converted)
     return tools
+
+
+def ask_user_tool() -> BaseTool:
+    @tool(ASK_USER)
+    def ask_user(question: str) -> str:
+        """Ask the user a question and wait for the answer. Use only when you are missing
+        information you need to continue."""
+        # The HITL middleware answers every call with the user's reply.
+        raise AssertionError("ask_user is answered by an interrupt, never run")
+
+    return ask_user
 
 
 @dataclass(frozen=True)

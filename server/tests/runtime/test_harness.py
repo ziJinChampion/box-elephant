@@ -458,21 +458,13 @@ async def test_build_errors(app, db, monkeypatch, mcp_server, case):
     assert SECRET not in message and "forward-secret" not in message
 
 
-@pytest.mark.parametrize("feature", ["subagents", "ask_user", "require_approval"])
-async def test_unavailable_features_are_refused(app, db, monkeypatch, mcp_server, feature):
+async def test_unavailable_features_are_refused(app, db, monkeypatch):
     env = await _env(app, db, monkeypatch)
-    if feature == "subagents":
-        resp = await env.c.post(
-            "/api/v1/agents", json={"name": "sub", "config": {"model": env.model_id}}
-        )
-        config: dict[str, Any] = {"subagents": [{"agent": resp.json()["id"], "description": "d"}]}
-    elif feature == "ask_user":
-        config = {"ask_user": True}
-    else:
-        config = {
-            "mcp_servers": [{"server": await _mcp(env, mcp_server), "require_approval": ["*"]}]
-        }
-    with pytest.raises(BuildError, match=f"not available yet: {feature}"):
+    resp = await env.c.post(
+        "/api/v1/agents", json={"name": "sub", "config": {"model": env.model_id}}
+    )
+    config = {"subagents": [{"agent": resp.json()["id"], "description": "d"}]}
+    with pytest.raises(BuildError, match="not available yet: subagents"):
         await _build(env, await _agent(env, **config))
 
 
