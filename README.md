@@ -13,6 +13,41 @@ export BE_SECRET_KEY=dev-secret-key-change-me-0123456789  # at least 32 characte
 uv run box-elephant serve
 ```
 
+## Running agents
+
+`box-elephant serve --role all|api|worker` picks the process role: `api` serves HTTP, `worker`
+executes runs, `all` (the default) does both. Any number of each can run side by side; at least
+one worker must be running at all times, or runs stay `pending`.
+
+The run API is compatible with [`langgraph-sdk`](https://pypi.org/project/langgraph-sdk/), using
+a project API key:
+
+```python
+from langgraph_sdk import get_client
+
+client = get_client(url="http://localhost:8000/api/lg", api_key="be_…")
+```
+
+If a worker crashes, another worker picks the run up and continues from its latest checkpoint. A
+tool call that was executing at the moment of the crash may run a second time, so tools must be
+idempotent.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BE_ROLE` | `all` | Process role when `--role` is not given |
+| `BE_WORKER_CONCURRENCY` | `10` | Runs one worker executes at once |
+| `BE_POLL_INTERVAL_SECONDS` | `5` | How often an idle worker checks the queue |
+| `BE_HEARTBEAT_INTERVAL_SECONDS` | `10` | How often a worker renews its running runs |
+| `BE_HEARTBEAT_TIMEOUT_SECONDS` | `60` | Silence after which a run's worker is presumed dead (more than twice the interval) |
+| `BE_SWEEP_INTERVAL_SECONDS` | `30` | How often workers look for runs of dead workers |
+| `BE_RUN_MAX_ATTEMPTS` | `3` | Attempts before a run that keeps losing its worker ends in `error` |
+| `BE_RUN_TIMEOUT_SECONDS` | `3600` | Wall-clock limit of one run |
+| `BE_STREAM_TTL_SECONDS` | `600` | How long a finished run's event stream stays replayable |
+| `BE_STREAM_MAXLEN` | `10000` | Events kept per run stream (oldest trimmed first) |
+| `BE_CHECKPOINT_POOL_SIZE` | `10` | Database connections for checkpoints, per process |
+| `BE_MODEL_TIMEOUT_SECONDS` | `120` | Timeout of one model request |
+| `BE_MCP_TOOL_TIMEOUT_SECONDS` | `60` | Timeout of one MCP tool call |
+
 ## Tests
 
 Tests start their own PostgreSQL and Redis containers via Testcontainers (Docker required).

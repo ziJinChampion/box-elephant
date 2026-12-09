@@ -28,7 +28,7 @@ from box_elephant.runtime.worker import Worker
 from box_elephant.settings import get_settings
 from tests.factories import OPEN_CLIENTS
 
-pytest_plugins = ["tests.mcp_fixture"]
+pytest_plugins = ["tests.mcp_fixture", "tests.llm_fixture"]
 
 
 def pytest_configure(config: pytest.Config) -> None:

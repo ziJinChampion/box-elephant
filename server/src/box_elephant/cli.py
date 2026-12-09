@@ -29,6 +29,9 @@ async def _migrate() -> None:
     engine = create_async_engine(get_settings().database_url)
     try:
         async with engine.connect() as conn:
+            # No open transaction while holding the lock: the checkpointer's CREATE INDEX
+            # CONCURRENTLY waits for every open transaction, this one included.
+            conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
             await conn.execute(text("SELECT pg_advisory_lock(:id)"), {"id": MIGRATE_LOCK_ID})
             try:
                 config = Config(str(ALEMBIC_INI))

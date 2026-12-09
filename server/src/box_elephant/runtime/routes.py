@@ -335,10 +335,12 @@ async def join_run_stream(
     run = await queue.get_run(db, scope, thread_id, run_id)
     if last_event_id is not None and not EVENT_ID.fullmatch(last_event_id):
         raise Invalid("invalid Last-Event-ID")
-    for mode in stream_mode or []:
+    # The SDK sends `stream_mode=` (empty) when the caller gives none.
+    modes = [m for m in stream_mode or [] if m]
+    for mode in modes:
         if mode not in run.stream_modes:
             raise Invalid(f"stream_mode not requested by the run: {mode}")
-    return _stream_response(scope, run, stream_mode, last_event_id, cancel=cancel_on_disconnect)
+    return _stream_response(scope, run, modes, last_event_id, cancel=cancel_on_disconnect)
 
 
 async def _cancel(db: AsyncSession, scope: Scope, thread_id: uuid.UUID, run_id: uuid.UUID) -> None:

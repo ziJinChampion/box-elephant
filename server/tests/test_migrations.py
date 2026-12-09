@@ -1,10 +1,16 @@
+import asyncio
+import os
 import subprocess
+import sys
+import uuid
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import text
+from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from box_elephant.db import get_engine
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 
@@ -58,3 +64,22 @@ async def test_autogenerate_ignores_checkpoint_tables(db: AsyncSession) -> None:
         ["uv", "run", "alembic", "check"], capture_output=True, text=True, cwd=SERVER_DIR
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+async def test_migrate_command_on_a_fresh_database(app: object) -> None:
+    # The checkpointer creates indexes CONCURRENTLY, which waits for every open transaction,
+    # so the connection holding the migration lock must not keep one open.
+    name = f"fresh_{uuid.uuid4().hex}"
+    url = make_url(os.environ["BE_DATABASE_URL"]).set(database=name)
+    async with get_engine().connect() as conn:
+        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        await conn.execute(text(f'CREATE DATABASE "{name}"'))
+        try:
+            env = {**os.environ, "BE_DATABASE_URL": url.render_as_string(hide_password=False)}
+            cmd = [sys.executable, "-m", "box_elephant.cli", "migrate"]
+            result = await asyncio.to_thread(
+                subprocess.run, cmd, env=env, capture_output=True, text=True, timeout=60
+            )
+            assert result.returncode == 0, result.stderr
+        finally:
+            await conn.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
