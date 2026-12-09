@@ -219,7 +219,17 @@ async def request_cancel(
     db: AsyncSession, scope: Scope, thread_id: uuid.UUID, run_id: uuid.UUID
 ) -> Run:
     thread = await get_thread(db, scope, thread_id, lock=True)
-    run = await get_run(db, scope, thread.id, run_id)
+    # Lock the run too (thread → run order): claim() takes only the run lock, so a claim that
+    # commits while we wait is seen here as running instead of being overwritten.
+    stmt = (
+        select(Run)
+        .where(Run.thread_id == thread.id, Run.id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    run = (await db.execute(stmt)).scalar_one_or_none()
+    if run is None:
+        raise NotFound("run not found")
     if run.status == "pending":
         run.status = "cancelled"
         run.context_enc = None

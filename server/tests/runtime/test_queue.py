@@ -367,3 +367,19 @@ async def test_thread_routes(app, db):
     assert set(listed[0]) == {"id", "agent_id", "status", "created_at", "updated_at"}
     assert len((await c.get("/api/v1/threads?limit=1&offset=1")).json()) == 1
     assert (await c.get("/api/v1/threads?limit=201")).status_code == 422
+
+
+async def test_cancel_racing_a_claim_does_not_overwrite_running_run(app, db):
+    _, scope, agent_id = await _setup(app, db)
+    thread, run = await _new_run(db, scope, agent_id)
+    async with get_engine().connect() as conn:
+        # A worker's claim holds the run row lock, not yet committed.
+        trans = await conn.begin()
+        await conn.execute(queue._CLAIM, {"worker_id": "w"})
+        cancel = asyncio.create_task(queue.request_cancel(db, scope, thread.id, run.id))
+        await asyncio.sleep(0.5)  # let request_cancel block behind the claim
+        await trans.commit()
+        await cancel
+    row = await _run(db, run.id)
+    assert row.status == "running" and row.worker_id == "w" and row.cancel_requested
+    assert (await _thread(db, thread.id)).status == "busy"
