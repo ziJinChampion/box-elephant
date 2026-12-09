@@ -44,7 +44,7 @@ LangSmith 收费且 Agent Server 不开源；Langfuse 的观测和 eval 做得�
 
 ## 3. 约束
 
-- 只能依赖 MIT / Apache-2.0 / BSD 类许可的库。`langgraph`、`langchain`、`langgraph-checkpoint-postgres`、`langchain-mcp-adapters` 可用。
+- 只能依赖 MIT / Apache-2.0 / BSD 类许可的库。`langgraph`、`langchain`、`langgraph-checkpoint-postgres`、`langchain-mcp-adapters` 可用。（M3 计划补充：`langgraph-checkpoint-postgres` 依赖 psycopg，许可是 LGPL-3.0；以未修改的依赖形式使用，判定可接受。）
 - 全新仓库，不搬运原内部系统的代码，只借鉴设计。
 - 平台不执行租户提供的代码（SaaS 安全边界）。
 - 租户会提供 URL（MCP server 地址、模型 base_url），服务端会去请求它们，SaaS 下必须防 SSRF。
@@ -206,6 +206,7 @@ limits:
 - 鉴权三种：无；静态请求头（加密存储）；转发（`forward_rules` 把 run 的 `context` 里的键映射成请求头，例如把调用方传入的用户 token 透传给 MCP server）。MCP 的 OAuth 授权流程第一阶段不做。
 - 转发凭据的生命周期（我的决定）：run 的 `context` 加密后存在 `runs` 行上，这样崩溃恢复时还能用；run 一离开 `pending / running`（包括进入 `interrupted`）就清空。审批后的恢复是一个新 run，调用方必须重新传 `context`。子 agent 继承父 run 的 `context`。`context` 不写入 checkpoint、事件流和日志。
 - **连接按 run 建立，不跨 run 复用（我的决定）**。跨 run 共享连接时，按调用方身份设置的凭据有串到其他租户请求上的风险，只能靠每 server 一把锁规避。按 run 建连从结构上排除这类问题，代价是每个 run 多一次握手，量大后再考虑带身份键的连接池。
+  - M3 计划细化：实际做到的是**按工具调用建立会话**，调用结束即关闭（`langchain-mcp-adapters` 的默认行为），隔离性更强，代价是每次工具调用多几个 HTTP 往返。运行时不重新拉取工具目录，用注册或刷新时存下的那份。
 
 ### 6.4 Harness：从配置到图
 
@@ -219,14 +220,15 @@ limits:
   - 每次委派是一次全新的子 agent 对话，调用之间不保留状态。
   - 父 agent 也可以对「委派给某个子 agent」这个动作本身配置审批，与子 agent 内部的审批互不影响。
   - 实现前必须先用一个最小样例验证：同一步里并行调用同一个子 agent 两次且各自中断时，命名空间不冲突、能分别恢复。验证不过则同一步内对同一子 agent 的调用改为串行。
-- 编译好的图按 `(agent_version_id, 所挂 MCP server 的 catalog_hash)` 缓存。版本不可变，所以不需要热更新轮询。
+  - **验证结论（2026-12-08，langgraph 1.2.25、langchain 1.5.2、langgraph-checkpoint-postgres 3.2.1）：通过，保持并行。** 每个并行的工具调用是独立的任务，子图状态落在各自的命名空间 `tools:<任务 id>` 下（两层嵌套时用 `|` 连接），中断 ID 互不相同，可以用重新构造的图按 ID 分别恢复。前提是子图不带自己的 checkpointer：给子图传 `checkpointer=True` 会让并行调用落进同一个命名空间并互相覆盖。详见 M3b 计划。
+- ~~编译好的图按 `(agent_version_id, 所挂 MCP server 的 catalog_hash)` 缓存。~~ M3 计划改为**不缓存，每个 run 现场构图**：实测构图约 4 毫秒，而模型客户端和 MCP 请求头本来就要按 run 创建。当次使用的 `catalog_hash` 记在 run 上。
 - checkpointer 用 `langgraph-checkpoint-postgres`，由运行时注入。
 
 ### 6.5 Run 队列与 worker
 
 Postgres 是唯一真相源，`runs` 表本身就是队列。
 
-状态：`pending → running → success | error | cancelled | interrupted | timeout`。
+状态：`pending → running → success | error | cancelled | interrupted | timeout`。`interrupted` 只表示等待人工输入；被取消的 run 是 `cancelled`（LangGraph Server 把两者都记为 `interrupted`，这里有意区分）。
 
 - **领取**：`SELECT … FOR UPDATE SKIP LOCKED`，条件是该 thread 上没有其他 `running` 的 run。领取时写 `worker_id`、`heartbeat_at`，`attempts + 1`。
 - **thread 串行**：同一 thread 同时只有一个活跃 run。新输入到来时的策略：`enqueue`（默认）或 `reject`。打断和回滚策略以后再加。
@@ -246,6 +248,7 @@ Postgres 是唯一真相源，`runs` 表本身就是队列。
 - API 和 worker 之间没有直接连接，任意 API 副本都能服务任意 run 的流。
 - 崩溃恢复后的流（我的决定）：旧事件不删。run 被重新领取后，worker 先发一个 `values` 事件（内容是恢复点 checkpoint 的完整状态），再继续。按 LangGraph 的约定，客户端以 `values` 为准覆盖本地状态，崩溃前那一步的半截输出随之被替换。不加自定义的重置事件，线格式保持兼容。「不重不漏」只对没有发生崩溃的续流成立。
 - 保留期：run 结束时给 Stream 设置过期时间（默认 10 分钟，可配）；运行中的 Stream 用 `MAXLEN` 限制长度，防止单个 run 撑爆内存。过期后要看结果就读 thread 状态，不依赖 Stream。
+- M3 计划细化：worker 只产出 run 创建时请求的流模式（`values`、`updates`、`messages-tuple`、`custom`），加入已有流时只能再收窄；流以一条 `end` 事件收尾，数据里带 run 的最终状态。
 
 ### 6.7 人工审批
 
@@ -257,6 +260,13 @@ Postgres 是唯一真相源，`runs` 表本身就是队列。
 - **向用户提问**（我的决定：进第一阶段）：内置工具 `ask_user`，agent 主动向用户要信息，在 agent 配置里可开关。
 
 一步里可能同时有多个中断（并行工具调用、多个子 agent）。中断事件带各自的 ID，恢复时按 ID 逐个作答，全部答完才继续。
+
+M3 计划细化：
+
+- 一次恢复可以只答一部分。已作答的调用各自继续，run 带着剩下的再次进入 `interrupted`；发起这些调用的那一步仍要等全部有结果才往下走。
+- 应答在入队前按中断自带的 JSON Schema 校验，ID 不属于该 thread 或应答不合格直接返回 422。
+- 在等待输入的 thread 上发普通消息是允许的，含义是放弃待处理项。
+- 中断对象上多一个平台字段 `agent_path`（从顶层 agent 到发起方的名字列表）。
 
 通知（邮件、IM、webhook）第一阶段不做，待审批项只在 UI 和 API 里可查。
 
@@ -281,6 +291,7 @@ threads、runs、stream 这几个端点的路径、请求体和 SSE 事件格式
 - 指定版本：在 `config.configurable.agent_version` 里传版本号。
 - thread 在第一个 run 时绑定到一个 agent，之后不能换 agent；同一 thread 的不同 run 可以用不同版本（状态只有消息历史，版本间兼容）。
 - 转发给 MCP 的凭据放在 run 的 `context` 里。CI 里有一个用 `langgraph-sdk` 跑通主流程的测试，用来防止线格式漂移。
+- M3 计划细化：运行 API 挂在 `/api/lg` 下（SDK 的 `url` 填到这一层）；API key 可以放 `Authorization: Bearer` 或 `X-Api-Key`；`thread_id` 只由服务端生成；子集之外的请求字段返回 422，不静默忽略。
 
 风险：对方 API 变动时要跟。因为只承诺子集，可控。
 
