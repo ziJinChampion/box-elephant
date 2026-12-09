@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import jsonschema
 from redis.exceptions import RedisError
+from referencing.exceptions import Unresolvable
 from sqlalchemy import ColumnElement, and_, case, exists, func, select, text, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
@@ -125,14 +126,18 @@ def validate_resume(interrupts: Sequence[Mapping[str, Any]], resume: object) -> 
     """Partial answers are allowed; every answer must fit its interrupt's response schema."""
     if not isinstance(resume, dict) or not resume:
         raise Invalid("resume must be an object keyed by interrupt id")
-    schemas = {i["id"]: i["response_schema"] for i in interrupts}
+    schemas = {i["id"]: i.get("response_schema") for i in interrupts}
     for id_, answer in resume.items():
         if id_ not in schemas:
             raise Invalid(f"unknown interrupt id: {id_}")
+        schema = schemas[id_]
         try:
-            jsonschema.validate(answer, schemas[id_])
-        except jsonschema.ValidationError as exc:
-            first = str(exc).splitlines()[0][:200]
+            if not isinstance(schema, dict):
+                raise jsonschema.SchemaError("interrupt has no response schema")
+            # The schema embeds the tool's input schema: it may itself be broken.
+            jsonschema.validate(answer, schema)
+        except (jsonschema.ValidationError, jsonschema.SchemaError, Unresolvable) as exc:
+            first = (str(exc).splitlines() or [""])[0][:200]
             raise Invalid(f"invalid decision for interrupt {id_}: {first}") from None
     return resume
 

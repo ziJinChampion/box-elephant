@@ -561,6 +561,16 @@ def test_validate_resume_rejects(resume, detail):
     assert exc_info.value.detail == detail
 
 
+@pytest.mark.parametrize(
+    "schema", [{"$ref": "http://example.invalid/x.json"}, {"type": "nope"}, None]
+)
+def test_validate_resume_unusable_schema_is_invalid(schema):
+    intr = {**_intr("x"), "response_schema": schema}
+    with pytest.raises(Invalid) as exc_info:
+        queue.validate_resume([intr], {"x": {"type": "approve"}})
+    assert exc_info.value.detail.startswith("invalid decision for interrupt x: ")
+
+
 def test_validate_resume_accepts_partial_answers():
     resume = {"y": {"type": "approve"}}
     assert queue.validate_resume([_intr("x"), _intr("y")], resume) == resume

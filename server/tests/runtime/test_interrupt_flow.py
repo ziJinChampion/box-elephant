@@ -425,25 +425,28 @@ async def test_lost_resume_run_does_not_replay_consumed_answers(app, db, monkeyp
     gate.release.set()
 
 
-def _held_finish(monkeypatch) -> tuple[asyncio.Event, asyncio.Event]:
-    """The first `queue.finish` signals `reached`, then waits for `release`."""
-    reached, release, real, calls = asyncio.Event(), asyncio.Event(), queue.finish, []
+def _held_finish(monkeypatch) -> tuple[asyncio.Event, asyncio.Event, list[asyncio.Task]]:
+    """The first `queue.finish` signals `reached`, then waits for `release`. The returned list
+    gets the (shielded, so detachable) settle task that call runs in."""
+    reached, release, real, settles = asyncio.Event(), asyncio.Event(), queue.finish, []
 
     async def finish(*args: Any, **kwargs: Any) -> bool:
-        calls.append(1)
-        if len(calls) == 1:
+        if not settles:
+            task = asyncio.current_task()
+            assert task is not None
+            settles.append(task)
             reached.set()
             await release.wait()
         return await real(*args, **kwargs)
 
     monkeypatch.setattr(queue, "finish", finish)
-    return reached, release
+    return reached, release, settles
 
 
 async def test_retried_partial_resume_does_not_answer_the_rest(app, db, monkeypatch, mcp_server):
     env, agent_id = await _setup(app, db, monkeypatch, mcp_server, echoes("a", "b"))
     thread, intrs, claimed = await _resume_run(env, agent_id, "a")
-    reached, release = _held_finish(monkeypatch)
+    reached, release, settles = _held_finish(monkeypatch)
     task = asyncio.create_task(execute(claimed, lambda: "lost"))
     await asyncio.wait_for(reached.wait(), 10)
     assert mcp_server.calls == [("echo", {"text": "a"})]
@@ -453,6 +456,8 @@ async def test_retried_partial_resume_does_not_answer_the_rest(app, db, monkeypa
     assert mcp_server.calls == [("echo", {"text": "a"})]  # b was never run
     assert [i["id"] for i in await pending(env, thread)] == [intrs["b"]["id"]]
     release.set()  # the stale settle goes through, fenced
+    await asyncio.wait_for(settles[0], 10)
+    assert (await _row(db, str(claimed.id))).status == "interrupted"
 
 
 FAKE = {
@@ -524,6 +529,17 @@ async def test_ask_user_flow_over_api(app, db, monkeypatch, worker):
     assert run["status"] == "success"
     (tm,) = [m for m in env.calls[-1] if isinstance(m, ToolMessage)]
     assert tm.content == "blue"
+
+
+async def test_ask_user_rejects_approve(app, db, monkeypatch, worker):
+    env = await _env(app, db, monkeypatch, script(("ask_user", {"question": "color?"})))
+    agent_id = await _agent(env, ask_user=True)
+    thread, (intr,) = await _interrupted(env, agent_id)
+    before = await _run_count(db)
+    resp = await _post(env, thread, _resume(agent_id, {intr["id"]: APPROVE}))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"].startswith(f"invalid decision for interrupt {intr['id']}: ")
+    assert await _run_count(db) == before
 
 
 async def test_interrupts_invisible_from_other_project(app, db, monkeypatch, mcp_server, worker):
