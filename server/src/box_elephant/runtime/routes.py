@@ -157,6 +157,9 @@ async def get_thread(thread_id: uuid.UUID, db: SessionDep, scope: ScopeDep) -> T
 
 @router.post("/api/lg/threads/search")
 async def search_threads(body: ThreadSearch, db: SessionDep, scope: ScopeDep) -> list[ThreadOut]:
+    for name, value in (body.model_extra or {}).items():
+        if value:  # the SDK sends ids/values/sort_by/sort_order/select/extract only when set
+            raise Invalid(f"unsupported field: {name}")
     threads = await queue.list_threads(
         db,
         scope,

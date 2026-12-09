@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 from langgraph.graph import START, MessagesState, StateGraph
+from langgraph_sdk import get_client
 from redis.asyncio import Redis
 from sqlalchemy import select, update
 
@@ -214,6 +215,38 @@ async def test_threads_search_filters_status_and_metadata(app, db):
     assert len(await ids(limit=1)) == 1
     resp = await env.c.post("/api/lg/threads/search", json={"status": "nope"})
     assert resp.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"ids": [str(uuid.uuid4())]},
+        {"values": {"k": "v"}},
+        {"sort_by": "created_at"},
+        {"sort_order": "asc"},
+        {"select": ["thread_id"]},
+        {"extract": {"last": "values.messages[-1]"}},
+    ],
+)
+async def test_threads_search_rejects_unimplemented_filters(app, db, extra):
+    env = await _setup(app, db)
+    resp = await env.c.post("/api/lg/threads/search", json=extra)
+    [name] = extra
+    assert resp.status_code == 422 and resp.json() == {"detail": f"unsupported field: {name}"}
+    assert (await env.c.post("/api/lg/threads/search", json={name: None})).status_code == 200
+
+
+async def test_threads_search_from_sdk(app, db, live_app):
+    env = await _setup(app, db)
+    thread_id = await _thread(env.c, metadata={"k": "v"})
+    key = env.c.headers["Authorization"].removeprefix("Bearer ")
+    client = get_client(url=f"{live_app}/api/lg", api_key=key)
+    try:
+        assert [t["thread_id"] for t in await client.threads.search()] == [thread_id]
+        found = await client.threads.search(status="idle", metadata={"k": "v"}, limit=5, offset=0)
+        assert [t["thread_id"] for t in found] == [thread_id]
+    finally:
+        await client.http.client.aclose()
 
 
 async def test_thread_state_before_any_run(app, db):

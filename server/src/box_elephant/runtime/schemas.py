@@ -45,6 +45,8 @@ class ThreadSummary(BaseModel):
 
 
 class ThreadSearch(BaseModel):
+    # Extra keys are kept so the route can reject filters and sorts it does not implement.
+    model_config = ConfigDict(extra="allow")
     limit: int = Field(10, ge=1, le=100)
     offset: int = Field(0, ge=0)
     status: Literal["idle", "busy", "interrupted", "error"] | None = None
