@@ -1,5 +1,7 @@
 import argparse
 import asyncio
+import os
+import signal
 from pathlib import Path
 
 import uvicorn
@@ -8,7 +10,9 @@ from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from box_elephant.app import close_resources
 from box_elephant.runtime.checkpoint import setup_checkpointer
+from box_elephant.runtime.worker import Worker
 from box_elephant.settings import get_settings
 
 MIGRATE_LOCK_ID = 727001
@@ -40,6 +44,21 @@ def migrate() -> None:
     asyncio.run(_migrate())
 
 
+async def _run_worker() -> None:
+    worker = Worker()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    task = asyncio.create_task(worker.run())
+    try:
+        await stop.wait()
+        await worker.stop()
+        await task
+    finally:
+        await close_resources()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="box-elephant")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -47,9 +66,19 @@ def main() -> None:
     serve = sub.add_parser("serve")
     serve.add_argument("--host", default="0.0.0.0")
     serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--role", choices=["all", "api", "worker"])
     args = parser.parse_args()
     if args.cmd == "migrate":
         migrate()
+        return
+    if args.role:
+        os.environ["BE_ROLE"] = args.role
+    migrate()
+    if get_settings().role == "worker":
+        asyncio.run(_run_worker())
     else:
-        migrate()
         uvicorn.run("box_elephant.app:create_app", factory=True, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
