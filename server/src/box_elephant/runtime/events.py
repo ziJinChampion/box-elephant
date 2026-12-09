@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Any
 
@@ -104,7 +104,7 @@ async def write_end(run_id: uuid.UUID, status: str, error: dict[str, str] | None
     await EventWriter(run_id).close(status, error)
 
 
-async def read_events(run_id: uuid.UUID, last_id: str | None) -> AsyncIterator[StoredEvent | None]:
+async def read_events(run_id: uuid.UUID, last_id: str | None) -> AsyncGenerator[StoredEvent | None]:
     key, last = stream_key(run_id), last_id or "0-0"
     while True:
         try:

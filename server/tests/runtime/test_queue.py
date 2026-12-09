@@ -355,7 +355,7 @@ async def test_checkpointer_roundtrip(app):
 
 async def test_thread_routes(app, db):
     c, _, _ = await _setup(app, db)
-    for field in ("thread_id", "if_exists"):
+    for field in ("thread_id", "if_exists", "supersteps", "ttl", "graph_id"):
         resp = await c.post("/api/lg/threads", json={field: "x"})
         assert resp.status_code == 422
         assert resp.json() == {"detail": f"unsupported field: {field}"}
