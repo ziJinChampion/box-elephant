@@ -129,9 +129,9 @@ async def _skill(env: Env, name: str = "guide-skill", extra: dict[str, bytes] | 
     return str(resp.json()["id"])
 
 
-async def _agent(env: Env, **config) -> str:
+async def _agent(env: Env, *, name: str = "a", **config) -> str:
     resp = await env.c.post(
-        "/api/v1/agents", json={"name": "a", "config": {"model": env.model_id, **config}}
+        "/api/v1/agents", json={"name": name, "config": {"model": env.model_id, **config}}
     )
     assert resp.status_code == 201, resp.text
     return str(resp.json()["id"])
@@ -456,16 +456,6 @@ async def test_build_errors(app, db, monkeypatch, mcp_server, case):
     message = str(exc_info.value)
     assert message == EXPECTED[case].format(**ids)
     assert SECRET not in message and "forward-secret" not in message
-
-
-async def test_unavailable_features_are_refused(app, db, monkeypatch):
-    env = await _env(app, db, monkeypatch)
-    resp = await env.c.post(
-        "/api/v1/agents", json={"name": "sub", "config": {"model": env.model_id}}
-    )
-    config = {"subagents": [{"agent": resp.json()["id"], "description": "d"}]}
-    with pytest.raises(BuildError, match="not available yet: subagents"):
-        await _build(env, await _agent(env, **config))
 
 
 async def test_failed_build_closes_models(app, db, monkeypatch):

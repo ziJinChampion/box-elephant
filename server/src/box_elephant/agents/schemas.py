@@ -43,6 +43,7 @@ class SubagentMount(_Strict):
     agent: uuid.UUID
     version: int | None = Field(default=None, ge=1)  # pinned at publish
     description: str = Field(min_length=1, max_length=1024)  # tells the parent when to delegate
+    require_approval: bool = False  # delegating to this subagent needs approval
 
 
 class Limits(_Strict):

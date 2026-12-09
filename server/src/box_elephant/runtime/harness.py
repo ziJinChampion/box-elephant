@@ -46,6 +46,8 @@ from box_elephant.runtime.tools import (
     mcp_tools,
     skill_tools,
     skills_prompt,
+    subagent_tool,
+    subagent_tool_name,
 )
 from box_elephant.skills import service as skills_service
 from box_elephant.tenancy.scope import Scope
@@ -64,10 +66,18 @@ class BuiltAgent:
     graph: CompiledStateGraph[Any, RunContext, Any, Any]
     context: RunContext
     catalog_hashes: dict[str, str]  # mcp server id -> catalog_hash
-    chat: ChatModel
+    chats: list[ChatModel]  # every model in the tree
 
     async def aclose(self) -> None:
-        await close_chat_model(self.chat)
+        await _close_all(self.chats)
+
+
+async def _close_all(chats: list[ChatModel]) -> None:
+    for chat in chats:
+        try:
+            await close_chat_model(chat)
+        except Exception:
+            logger.exception("closing a model failed")
 
 
 class DanglingToolCallsMiddleware(AgentMiddleware[Any, RunContext, Any]):
@@ -116,10 +126,6 @@ def _on_tool_error(exc: Exception, request: ToolCallRequest) -> str:
     return f"Tool `{name}` failed: {type(exc).__name__}"
 
 
-def _unavailable(config: AgentConfig) -> list[str]:
-    return ["subagents"] if config.subagents else []
-
-
 def approval_rules(
     server: McpServer, mount: McpMount, tools: Sequence[BaseTool]
 ) -> dict[str, InterruptOnConfig]:
@@ -143,7 +149,8 @@ async def build_agent(
     usage_base: int = 0,
     checkpointer: BaseCheckpointSaver[Any],
 ) -> BuiltAgent:
-    """Only reads `db`; close the session before running the graph."""
+    """Only reads `db`; close the session before running the graph. Subagents become tools
+    whose graphs share the top-level graph's checkpointer and this run's `RunContext`."""
     try:
         agent = await agents_service.get_agent(db, scope, agent_id)
     except NotFound:
@@ -153,23 +160,26 @@ async def build_agent(
     except NotFound:
         raise BuildError(f"agent version not found: {version}") from None
     config = AgentConfig.model_validate(av.config)
-    if features := _unavailable(config):
-        # Refuse rather than run the agent without its subagents (lifted later in M3b).
-        raise BuildError(
-            f"this agent uses features that are not available yet: {', '.join(features)}"
-        )
 
     secrets: list[str] = []
-    try:
-        chat = await get_chat_model(db, scope, config.model, config.params, secrets=secrets)
-    except NotFound:
-        raise BuildError(f"model is archived or missing: {config.model}") from None
-    except Invalid as exc:
-        raise BuildError(exc.detail) from None
-    try:
+    chats: list[ChatModel] = []
+    catalog_hashes: dict[str, str] = {}
+
+    async def build(
+        config: AgentConfig, path: list[str], depth: int
+    ) -> CompiledStateGraph[Any, RunContext, Any, Any]:
+        if depth > agents_service.MAX_DEPTH:
+            raise BuildError("subagent nesting too deep")  # refused at publish already
+        try:
+            chat = await get_chat_model(db, scope, config.model, config.params, secrets=secrets)
+        except NotFound:
+            raise BuildError(f"model is archived or missing: {config.model}") from None
+        except Invalid as exc:
+            raise BuildError(exc.detail) from None
+        chats.append(chat)
+
         tools: list[BaseTool] = []
         interrupt_on: dict[str, bool | InterruptOnConfig] = {}
-        catalog_hashes: dict[str, str] = {}
         for mount in config.mcp_servers:
             try:
                 server = await mcp_service.get_server(db, scope, mount.server)
@@ -179,7 +189,7 @@ async def build_agent(
                 headers = mcp_service.resolve_headers(server, forward)
             except Invalid as exc:
                 raise BuildError(exc.detail) from None
-            secrets += headers.values()
+            secrets.extend(headers.values())
             mounted = mcp_tools(server, mount, headers)
             tools += mounted
             interrupt_on |= approval_rules(server, mount, mounted)
@@ -203,10 +213,29 @@ async def build_agent(
                 )
             )
         tools += skill_tools(skills)
+
+        for sub in config.subagents:
+            try:
+                child = await agents_service.get_agent(db, scope, sub.agent)
+            except NotFound:
+                raise BuildError(f"agent is archived or missing: {sub.agent}") from None
+            pinned = sub.version or child.current_version  # always pinned at publish
+            try:
+                cv = await agents_service.get_version(db, child, pinned)
+            except NotFound:
+                raise BuildError(f"agent version not found: {sub.agent}@{pinned}") from None
+            name = subagent_tool_name(child.name)
+            if name is None:
+                raise BuildError(f"agent name is too long to mount as a subagent: {child.name}")
+            child_path = [*path, child.name]
+            graph = await build(AgentConfig.model_validate(cv.config), child_path, depth + 1)
+            tools.append(subagent_tool(name, sub.description, graph, child_path))
+            if sub.require_approval:
+                interrupt_on[name] = {"allowed_decisions": TOOL_DECISIONS}
+
         if config.ask_user:
             tools.append(ask_user_tool())
             interrupt_on[ASK_USER] = {"allowed_decisions": ["respond"]}
-        secrets += forward.values()
 
         primary = chat.runnable if isinstance(chat, RunnableWithFallbacks) else chat
         limits = config.limits
@@ -225,7 +254,7 @@ async def build_agent(
             middleware.insert(
                 -1, HumanInTheLoopMiddleware(interrupt_on=interrupt_on, interrupt_mode="per_call")
             )
-        graph = create_agent(
+        return create_agent(
             # A model with fallbacks is a RunnableWithFallbacks; create_agent only calls
             # bind_tools/ainvoke on it, which it forwards to every model in the chain.
             model=cast(BaseChatModel, chat),
@@ -234,12 +263,18 @@ async def build_agent(
             or None,
             middleware=middleware,
             context_schema=RunContext,
-            checkpointer=checkpointer,
-            name=agent.name,
+            # Subgraphs never get one: parallel calls of one subagent would share a namespace
+            # and overwrite each other's state. They inherit the top-level checkpointer.
+            checkpointer=checkpointer if depth == 0 else None,
+            name=path[-1],
         )
+
+    try:
+        graph = await build(config, [agent.name], 0)
     except BaseException:
-        await close_chat_model(chat)
+        await _close_all(chats)
         raise
+    secrets.extend(forward.values())
 
     usage = UsageMetadataCallbackHandler()
     context = RunContext(
@@ -248,8 +283,9 @@ async def build_agent(
         forward=forward,
         usage=usage,
         usage_base=usage_base,
-        token_limit=limits.max_tokens_per_run,
+        token_limit=config.limits.max_tokens_per_run,
         secrets=secrets,
     )
-    # Every model call in the graph (summaries included) reports to `usage`.
-    return BuiltAgent(graph.with_config(callbacks=[usage]), context, catalog_hashes, chat)
+    # Every model call in the tree (summaries included) reports to `usage`; callbacks reach
+    # the subgraphs through the running parent.
+    return BuiltAgent(graph.with_config(callbacks=[usage]), context, catalog_hashes, chats)

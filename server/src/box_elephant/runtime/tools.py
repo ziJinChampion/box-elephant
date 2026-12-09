@@ -8,9 +8,12 @@ from typing import Any
 
 import httpx
 from langchain.tools import ToolRuntime
+from langchain_core.messages import HumanMessage
 from langchain_core.tools import BaseTool, tool
 from langchain_mcp_adapters.sessions import StreamableHttpConnection
 from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
+from langgraph.errors import GraphInterrupt
+from langgraph.graph.state import CompiledStateGraph
 from mcp.types import Tool as MCPTool
 
 from box_elephant.agents.schemas import McpMount
@@ -33,6 +36,35 @@ ASK_USER = "ask_user"
 def mcp_tool_name(server_name: str, tool_name: str) -> str | None:
     name = f"mcp__{server_name}__{tool_name}"
     return name if TOOL_NAME.fullmatch(name) else None
+
+
+def subagent_tool_name(agent_name: str) -> str | None:
+    name = f"agent__{agent_name}"
+    return name if TOOL_NAME.fullmatch(name) else None
+
+
+def subagent_tool(
+    name: str,
+    description: str,
+    graph: CompiledStateGraph[Any, RunContext, Any, Any],
+    path: list[str],
+) -> BaseTool:
+    """`path`: agent names from the top-level agent down to this subagent."""
+
+    @tool(name, description=description)
+    async def delegate(task: str, runtime: ToolRuntime[RunContext, Any]) -> str:
+        # No config: the checkpointer, namespace and callbacks come from the running parent.
+        # The child starts from the task alone; it never sees earlier delegations.
+        try:
+            out = await graph.ainvoke({"messages": [HumanMessage(task)]}, context=runtime.context)
+        except GraphInterrupt as exc:
+            for item in exc.args[0]:
+                # The innermost subagent records first; outer ones keep its path.
+                runtime.context.interrupt_paths.setdefault(item.id, path)
+            raise
+        return str(out["messages"][-1].text)
+
+    return delegate
 
 
 def _mcp_client(

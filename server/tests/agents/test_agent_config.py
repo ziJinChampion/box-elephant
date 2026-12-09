@@ -105,3 +105,10 @@ def test_compact_at_tokens_default_and_bounds():
         {"model": M, "limits": {"max_steps": 5, "max_tokens_per_run": 5_000}}
     )
     assert old.limits.compact_at_tokens == 100_000
+
+
+def test_subagent_require_approval_defaults_false():
+    cfg = AgentConfig.model_validate(
+        {"model": M, "subagents": [{"agent": _u(), "description": "d", "version": 1}]}
+    )
+    assert cfg.subagents[0].require_approval is False

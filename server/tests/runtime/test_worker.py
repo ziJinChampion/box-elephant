@@ -223,7 +223,7 @@ async def test_subgraph_events_are_filtered_by_flag(app, db, monkeypatch, flag):
         context = RunContext(
             scope, run_id, forward, UsageMetadataCallbackHandler(), usage_base, 10**9, []
         )
-        return BuiltAgent(graph, context, {}, env.models["main"])
+        return BuiltAgent(graph, context, {}, [env.models["main"]])
 
     monkeypatch.setattr(worker_mod, "build_agent", fake_build)
     run = await _new_run(

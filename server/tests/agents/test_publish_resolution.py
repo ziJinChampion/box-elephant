@@ -24,7 +24,12 @@ def _scope(project) -> Scope:
 
 
 def _sub(agent_id: str, version: int | None = None) -> dict:
-    return {"agent": agent_id, "version": version, "description": "delegate"}
+    return {
+        "agent": agent_id,
+        "version": version,
+        "description": "delegate",
+        "require_approval": False,
+    }
 
 
 async def _post(c, config: dict, name: str = "a"):
