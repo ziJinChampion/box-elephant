@@ -48,6 +48,32 @@ idempotent.
 | `BE_MODEL_TIMEOUT_SECONDS` | `120` | Timeout of one model request |
 | `BE_MCP_TOOL_TIMEOUT_SECONDS` | `60` | Timeout of one MCP tool call |
 
+## Human in the loop
+
+A run pauses when the agent calls an MCP tool matching one of the mount's `require_approval`
+patterns, calls `ask_user` (enabled by `ask_user: true`), or delegates to a subagent mounted with
+`require_approval: true`. The run then ends `interrupted`; the pending items are under
+`interrupts` in `GET /api/lg/threads/{id}/state`, each with `id`, `value`, `response_schema` and
+`agent_path` (the agents from the top-level one down to the one asking).
+
+To resume, start a new run whose `command.resume` maps interrupt IDs to answers:
+
+```json
+{"command": {"resume": {
+  "<id-1>": {"type": "approve"},
+  "<id-2>": {"type": "edit", "edited_action": {"name": "mcp__srv__echo", "args": {"text": "hi"}}},
+  "<id-3>": {"type": "reject", "message": "not now"},
+  "<id-4>": {"type": "respond", "message": "blue"}
+}}}
+```
+
+`respond` answers `ask_user`; the other three answer approvals. You may answer only some of the
+items; the run then ends `interrupted` again with the rest.
+
+- A resume run must send `context` again.
+- Sending a new message to an `interrupted` thread abandons its pending items.
+- `max_steps` and `max_tokens_per_run` apply per run; each resume starts counting from zero.
+
 ## Tests
 
 Tests start their own PostgreSQL and Redis containers via Testcontainers (Docker required).

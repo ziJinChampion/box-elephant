@@ -28,9 +28,12 @@ def echo_then_done(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return {"content": "", "tool_calls": [call]}
 
 
-async def sdk_setup(app, db, llm, mcp_server) -> str:
-    """A project with an `openai_compatible` model on `llm` and an agent using `mcp_server`;
-    returns the project's API key."""
+async def sdk_setup(
+    app, db, llm, mcp_server, require_approval: list[str] | None = None, parent: str | None = None
+) -> str:
+    """A project with an `openai_compatible` model on `llm` and an agent using `mcp_server`
+    (its mount gated by `require_approval`), plus an agent named `parent` that mounts it as a
+    subagent when given; returns the project's API key."""
     llm.reset()
     owner, _ = await project_client(app, db)
     resp = await owner.post(
@@ -46,8 +49,11 @@ async def sdk_setup(app, db, llm, mcp_server) -> str:
     body = {"name": "srv", "url": mcp_server.url, "auth_type": "none"}
     resp = await owner.post("/api/v1/mcp-servers", json=body)
     assert resp.status_code == 201 and resp.json()["status"] == "ok", resp.text
-    config = {"model": model, "mcp_servers": [{"server": resp.json()["id"]}]}
-    await make_agent(owner, AGENT, config)
+    mount = {"server": resp.json()["id"], "require_approval": require_approval or []}
+    child = await make_agent(owner, AGENT, {"model": model, "mcp_servers": [mount]})
+    if parent:
+        sub = {"agent": child["id"], "description": "does sub-tasks"}
+        await make_agent(owner, parent, {"model": model, "subagents": [sub]})
     resp = await owner.post("/api/v1/api-keys", json={"name": "sdk"})
     assert resp.status_code == 201, resp.text
     return str(resp.json()["key"])
